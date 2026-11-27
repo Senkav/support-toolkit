@@ -1,4 +1,4 @@
--- Support Helper v42: support modules and support-only status island.
+-- Support Helper v43: support modules and support-only status island.
 -- SECTION: SUPPORT
 local function load_support()
 -- Umbrella Lua API v2.0 + GLOBALS_API.md.
@@ -34,7 +34,7 @@ end)
 if bind_ok then
     ui.bypass = bind_result
 else
-    Log.Write("[Support Kill Guard v42] Optional bypass unavailable: " .. tostring(bind_result))
+    Log.Write("[Support Kill Guard v43] Optional bypass unavailable: " .. tostring(bind_result))
 end
 ui.enabled:ToolTip("Protect kills with attacks and abilities together. Incoming damage and CM Frostbite duration are included automatically. Enable manually when playing support.")
 ui.margin:ToolTip("0 = cancel predicted lethal damage only. Higher values also protect enemies just above lethal health.")
@@ -798,7 +798,7 @@ end
 function script.OnDraw()
     if not ui.status:Get() then return end
     if not state.font then state.font = Render.LoadFont("Arial", Enum.FontCreate.FONTFLAG_ANTIALIAS, 500) end
-    Render.Text(state.font, 16, "Support Kill Guard v42: " .. state.message,
+    Render.Text(state.font, 16, "Support Kill Guard v43: " .. state.message,
         Vec2(30, 220), Color(255, 220, 120, 255))
     Render.Text(state.font, 14, "Orders: " .. tostring(state.order_count) .. " / " .. state.order_info,
         Vec2(30, 242), Color(230, 230, 230, 255))
@@ -927,7 +927,7 @@ function script.OnPreReload()
 end
 
 group:Label("VERSION 40 - initialization complete")
-Log.Write("[Support Kill Guard v42] Loaded. Menu: Scripts > Scripts > Support Kill Guard > Settings > Main")
+Log.Write("[Support Kill Guard v43] Loaded. Menu: Scripts > Scripts > Support Kill Guard > Settings > Main")
 -- Ward placement guard. Camp ownership comes only from known manager data;
 -- neutral camp team numbers are never interpreted as map-side ownership.
 ui.wards = group:Switch("Ward placement guard", true)
@@ -1239,6 +1239,8 @@ end
 -- Pull helper: opt-in one-shot task. The lane wave must be observed moving.
 ui.pull=group:Switch("Pull helper",false)
 ui.pull_half=group:Switch("Attempt partial pull (experimental)",false)
+ui.missing_audio=group:Switch("Enemy missing sound",false)
+ui.missing_until=group:Slider("Enemy missing sound until (minute)",1,20,10)
 ui.lane_advisor=ui.pull -- Wave advice, camp selection and monitoring share one module.
 local pull_key_ok,pull_key=pcall(function() return group:Bind("Start or cancel pull",Enum.ButtonCode.KEY_NONE) end)
 if pull_key_ok then ui.pull_key=pull_key end
@@ -1272,6 +1274,48 @@ local function pull_visible(unit)
 end
 -- Lane warnings use visible evidence only; a missing enemy is not a confirmed dive.
 local lane_alert={dive=nil,enemy_pull=nil,next_check=-math.huge,candidate=nil,since=nil,hits={}}
+local missing_alert={tracked={},status="Звук отсутствующих врагов выключен",next_check=-math.huge}
+local function missing_alert_update()
+    local now=GameRules.GetGameTime()
+    if not ui.missing_audio:Get() then
+        missing_alert.tracked={}; missing_alert.status="Звук отсутствующих врагов выключен"
+        return
+    end
+    if now<0 or now>ui.missing_until:Get()*60 then
+        missing_alert.tracked={}; missing_alert.status="Звуки завершены по лимиту времени"
+        return
+    end
+    if optional(GameRules.IsPaused) or now<missing_alert.next_check then return end
+    missing_alert.next_check=now+0.5
+    local me=Heroes.GetLocal()
+    local heroes=optional(Heroes.GetAll)
+    if not alive(me) or type(heroes)~="table" then
+        missing_alert.status="Нет данных для проверки линии"
+        return
+    end
+    local anchor=Entity.GetAbsOrigin(me)
+    for _,hero in pairs(heroes) do
+        if alive(hero) and not Entity.IsSameTeam(hero,me) and not optional(NPC.IsIllusion,hero) then
+            local index=optional(Entity.GetIndex,hero)
+            if type(index)=="number" and index>0 then
+                local visible=pull_visible(hero)
+                local record=missing_alert.tracked[index]
+                if visible and pull_distance(anchor,Entity.GetAbsOrigin(hero))<=2400 then
+                    missing_alert.tracked[index]={name=(optional(NPC.GetUnitName,hero) or "Враг"):gsub("npc_dota_hero_",""),seen=now,alerted=false}
+                elseif record and not visible and now-record.seen>=7 and not record.alerted then
+                    record.alerted=true
+                    missing_alert.status=record.name.." не видно 7+ сек"
+                    local played=optional(Engine and Engine.PlayVol,"sounds/npc/courier/courier_acknowledge.vsnd_c",0.35)
+                    if played==false then missing_alert.status=record.name.." не видно, звук недоступен" end
+                end
+            end
+        end
+    end
+end
+register_update("enemy_missing_sound",function()
+    local ok,err=pcall(missing_alert_update)
+    if not ok then missing_alert.status="Ошибка проверки отсутствия: "..tostring(err) end
+end)
 local function lane_alert_update()
     local now=GameRules.GetGameTime()
     if not ui.pull:Get() then
@@ -1387,6 +1431,7 @@ function script.OnGameEnd()
     lane_alert.dive=nil; lane_alert.enemy_pull=nil; lane_alert.candidate=nil; lane_alert.since=nil
     lane_alert.next_check=-math.huge
     lane_alert.hits={}
+    missing_alert.tracked={}; missing_alert.status="Ожидание новой игры"; missing_alert.next_check=-math.huge
     lane_alert_end()
 end
 local function lane_advice_update()
@@ -2426,7 +2471,7 @@ local function panel_draw()
     rect(0,0,640,490,Color(18,24,34,250),12)
     rect(0,0,640,63,Color(28,38,54,255),12)
     text("SUPPORT HELPER",22,14,22)
-    text("Kill Guard v42",23,42,12,muted)
+    text("Kill Guard v43",23,42,12,muted)
     button(0,0,590,63,function()
         local mx,my=panel_cursor(); panel.drag={x=mx-panel.x,y=my-panel.y}
     end)
@@ -2500,13 +2545,11 @@ local function panel_draw()
     elseif panel.tab==8 then
         row(122,"Линия и отводы","Выбор кемпа, его состояние и равновесие линии",ui.pull)
         row(183,"Половинный отвод (тест)","Тайминг позже; зависит от нейтралов и рельефа",ui.pull_half)
-        text("Выбор лагеря не запускает отвод. Для запуска нужна бинда.",24,265,12,muted)
-        text(pull.status,24,302,13,green)
-        text(lane_alert.dive or lane_alert.enemy_pull or lane_advice.status,24,327,12,muted)
-        text(pull.watch and pull.watch.status or "",24,350,11,pull.watch and pull.watch.warning and Color(255,180,100,255) or muted)
-        text("Выбери кемп переключателем над лагерем.",24,376,11,muted)
-        text("Запуск: Start or cancel pull в меню Umbrella.",24,396,11,muted)
-        text("Проверь спавн-бокс, если нейтралов нет.",24,416,11,muted)
+        row(244,"Звук, если враг пропал с линии","После 7 секунд вне обзора, один сигнал на героя",ui.missing_audio)
+        stepper(305,"Звуки до игровой минуты",ui.missing_until,1,20,1," мин")
+        text(missing_alert.status,24,365,12,green)
+        text(pull.status,24,389,12,green)
+        text(lane_alert.dive or lane_alert.enemy_pull or lane_advice.status,24,411,11,muted)
     else
         row(122,"Попытка деная нейтралами","Низкий HP + прогноз смерти или сильный входящий урон",ui.neutral_deny)
         stepper(185,"Максимум здоровья для попытки",ui.deny_hp,5,40,5,"%")
@@ -2863,7 +2906,7 @@ end
 
 -- Check once per script load. The installed version runs until the next reload.
 local function check_release()
-    local current=42
+    local current=43
     local base="https://raw.githubusercontent.com/Senkav/support-toolkit/main/"
     if not (HTTP and HTTP.Request and debug and debug.getinfo and io and io.open and os and os.rename and load) then return end
     local source=debug.getinfo(1,"S").source
