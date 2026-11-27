@@ -1,4 +1,5 @@
--- Support Helper v43: support modules and support-only status island.
+-- Support Helper v44: support modules and support-only status island.
+local RELEASE_VERSION=44
 -- SECTION: SUPPORT
 local function load_support()
 -- Umbrella Lua API v2.0 + GLOBALS_API.md.
@@ -11,7 +12,7 @@ local function register_update(name,handler)
     update_modules[#update_modules+1]={name=name,handler=handler}
 end
 local group = Menu.Create("Scripts", "Scripts", "Support Kill Guard"):Create("Settings"):Create("Main")
-group:Label("Support Kill Guard - VERSION 40")
+group:Label("Support Kill Guard - VERSION "..RELEASE_VERSION.."")
 -- Calculation details are part of the protection policy, not separate modes.
 local calculation_policy={Get=function() return true end}
 local ui = {
@@ -34,7 +35,7 @@ end)
 if bind_ok then
     ui.bypass = bind_result
 else
-    Log.Write("[Support Kill Guard v43] Optional bypass unavailable: " .. tostring(bind_result))
+    Log.Write("[Support Kill Guard v"..RELEASE_VERSION.."] Optional bypass unavailable: " .. tostring(bind_result))
 end
 ui.enabled:ToolTip("Protect kills with attacks and abilities together. Incoming damage and CM Frostbite duration are included automatically. Enable manually when playing support.")
 ui.margin:ToolTip("0 = cancel predicted lethal damage only. Higher values also protect enemies just above lethal health.")
@@ -798,7 +799,7 @@ end
 function script.OnDraw()
     if not ui.status:Get() then return end
     if not state.font then state.font = Render.LoadFont("Arial", Enum.FontCreate.FONTFLAG_ANTIALIAS, 500) end
-    Render.Text(state.font, 16, "Support Kill Guard v43: " .. state.message,
+    Render.Text(state.font, 16, "Support Kill Guard v"..RELEASE_VERSION..": " .. state.message,
         Vec2(30, 220), Color(255, 220, 120, 255))
     Render.Text(state.font, 14, "Orders: " .. tostring(state.order_count) .. " / " .. state.order_info,
         Vec2(30, 242), Color(230, 230, 230, 255))
@@ -926,8 +927,8 @@ function script.OnPreReload()
     script.OnGameEnd()
 end
 
-group:Label("VERSION 40 - initialization complete")
-Log.Write("[Support Kill Guard v43] Loaded. Menu: Scripts > Scripts > Support Kill Guard > Settings > Main")
+group:Label("VERSION "..RELEASE_VERSION.." - initialization complete")
+Log.Write("[Support Kill Guard v"..RELEASE_VERSION.."] Loaded. Menu: Scripts > Scripts > Support Kill Guard > Settings > Main")
 -- Ward placement guard. Camp ownership comes only from known manager data;
 -- neutral camp team numbers are never interpreted as map-side ownership.
 ui.wards = group:Switch("Ward placement guard", true)
@@ -1275,41 +1276,71 @@ end
 -- Lane warnings use visible evidence only; a missing enemy is not a confirmed dive.
 local lane_alert={dive=nil,enemy_pull=nil,next_check=-math.huge,candidate=nil,since=nil,hits={}}
 local missing_alert={tracked={},status="Звук отсутствующих врагов выключен",next_check=-math.huge}
+local function reset_missing(message)
+    if next(missing_alert.tracked) then missing_alert.tracked={} end
+    missing_alert.status=message
+end
 local function missing_alert_update()
-    local now=GameRules.GetGameTime()
-    if not ui.missing_audio:Get() then
-        missing_alert.tracked={}; missing_alert.status="Звук отсутствующих врагов выключен"
-        return
-    end
-    if now<0 or now>ui.missing_until:Get()*60 then
-        missing_alert.tracked={}; missing_alert.status="Звуки завершены по лимиту времени"
-        return
-    end
+    local now=optional(GameRules.GetDOTATime) or GameRules.GetGameTime()
+    if not ui.missing_audio:Get() then return reset_missing("Сигнал выключен") end
+    if now<0 or now>=ui.missing_until:Get()*60 then return reset_missing("Вне времени наблюдения") end
     if optional(GameRules.IsPaused) or now<missing_alert.next_check then return end
     missing_alert.next_check=now+0.5
     local me=Heroes.GetLocal()
     local heroes=optional(Heroes.GetAll)
-    if not alive(me) or type(heroes)~="table" then
-        missing_alert.status="Нет данных для проверки линии"
-        return
+    if not alive(me) or type(heroes)~="table" then return reset_missing("Ожидание данных линии") end
+    local origin=Entity.GetAbsOrigin(me)
+    local waves={}
+    for _,unit in pairs(optional(NPCs and NPCs.GetAll) or {}) do
+        if optional(NPC.IsLaneCreep,unit) and pull_visible(unit) then
+            local pos=Entity.GetAbsOrigin(unit)
+            if pull_distance(origin,pos)<=2400 then waves[#waves+1]=pos end
+        end
     end
-    local anchor=Entity.GetAbsOrigin(me)
+    local seen,missing,observed={},{},{}
+    local ring=false
     for _,hero in pairs(heroes) do
-        if alive(hero) and not Entity.IsSameTeam(hero,me) and not optional(NPC.IsIllusion,hero) then
-            local index=optional(Entity.GetIndex,hero)
-            if type(index)=="number" and index>0 then
-                local visible=pull_visible(hero)
-                local record=missing_alert.tracked[index]
-                if visible and pull_distance(anchor,Entity.GetAbsOrigin(hero))<=2400 then
-                    missing_alert.tracked[index]={name=(optional(NPC.GetUnitName,hero) or "Враг"):gsub("npc_dota_hero_",""),seen=now,alerted=false}
-                elseif record and not visible and now-record.seen>=7 and not record.alerted then
-                    record.alerted=true
-                    missing_alert.status=record.name.." не видно 7+ сек"
-                    local played=optional(Engine and Engine.PlayVol,"sounds/npc/courier/courier_acknowledge.vsnd_c",0.35)
-                    if played==false then missing_alert.status=record.name.." не видно, звук недоступен" end
+        local id=optional(Entity.GetIndex,hero)
+        if id and alive(hero) and not Entity.IsSameTeam(hero,me) and NPC.IsIllusion(hero)==false then
+            observed[id]=true
+            local record=missing_alert.tracked[id]
+            if pull_visible(hero) then
+                local pos=Entity.GetAbsOrigin(hero)
+                local on_lane=false
+                for _,wave in ipairs(waves) do
+                    if pull_distance(pos,wave)<=900 and pull_distance(pos,origin)<=2400 then on_lane=true; break end
+                end
+                if on_lane then
+                    record=record or {name=(optional(NPC.GetUnitName,hero) or "Враг"):gsub("npc_dota_hero_","")}
+                    record.hidden=nil
+                    record.alerted=false
+                    missing_alert.tracked[id]=record
+                    seen[#seen+1]=record.name
+                else
+                    missing_alert.tracked[id]=nil
+                end
+            elseif record then
+                record.hidden=record.hidden or now
+                if now-record.hidden>=7 then
+                    missing[#missing+1]=record.name
+                    if not record.alerted then ring=true; record.alerted=true end
                 end
             end
         end
+    end
+    for id in pairs(missing_alert.tracked) do
+        if not observed[id] then missing_alert.tracked[id]=nil end
+    end
+    if ring then
+        local ok,result=pcall(Engine and Engine.PlayVol,"sounds/npc/courier/courier_acknowledge.vsnd_c",0.35)
+        missing_alert.audio_failed=not ok or result==false
+    end
+    if #missing>0 then
+        missing_alert.status="Не видно 7+ сек: "..table.concat(missing,", ")..(missing_alert.audio_failed and " (звук недоступен)" or "")
+    elseif #seen>0 then
+        missing_alert.status="На линии: "..table.concat(seen,", ")
+    else
+        missing_alert.status=next(missing_alert.tracked) and "Проверяю отсутствие" or "Жду появления врага на линии"
     end
 end
 register_update("enemy_missing_sound",function()
@@ -2471,7 +2502,7 @@ local function panel_draw()
     rect(0,0,640,490,Color(18,24,34,250),12)
     rect(0,0,640,63,Color(28,38,54,255),12)
     text("SUPPORT HELPER",22,14,22)
-    text("Kill Guard v43",23,42,12,muted)
+    text("Kill Guard v"..RELEASE_VERSION.."",23,42,12,muted)
     button(0,0,590,63,function()
         local mx,my=panel_cursor(); panel.drag={x=mx-panel.x,y=my-panel.y}
     end)
@@ -2906,7 +2937,7 @@ end
 
 -- Check once per script load. The installed version runs until the next reload.
 local function check_release()
-    local current=43
+    local current=RELEASE_VERSION
     local base="https://raw.githubusercontent.com/Senkav/support-toolkit/main/"
     if not (HTTP and HTTP.Request and debug and debug.getinfo and io and io.open and os and os.rename and load) then return end
     local source=debug.getinfo(1,"S").source
@@ -2944,10 +2975,17 @@ local function check_release()
             local written=out:write(body)
             local closed=out:close()
             if not written or not closed then os.remove(tmp); return end
-            if not os.rename(path,backup) then os.remove(tmp); log("Не удалось сохранить резервную копию"); return end
+            local original=io.open(path,"rb")
+            local bytes=original and original:read("*a")
+            if original then original:close() end
+            local copy=bytes and io.open(backup,"wb")
+            if not copy then os.remove(tmp); return end
+            local saved=copy:write(bytes)
+            local finished=copy:close()
+            if not saved or not finished then os.remove(tmp); return end
             if not os.rename(tmp,path) then
-                if not os.rename(backup,path) then log("Восстанови скрипт из "..backup) end
                 os.remove(tmp)
+                log("Автозамена недоступна. Установи новую версию вручную. Текущая копия сохранена.")
                 return
             end
             log("Установлена v"..version..". Вступит в силу при следующей загрузке скриптов.")
