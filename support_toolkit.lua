@@ -1,5 +1,5 @@
--- Support Helper v44: support modules and support-only status island.
-local RELEASE_VERSION=44
+-- Support Helper v45: support modules and support-only status island.
+local RELEASE_VERSION=45
 -- SECTION: SUPPORT
 local function load_support()
 -- Umbrella Lua API v2.0 + GLOBALS_API.md.
@@ -1239,6 +1239,7 @@ function script.OnGameEnd()
 end
 -- Pull helper: opt-in one-shot task. The lane wave must be observed moving.
 ui.pull=group:Switch("Pull helper",false)
+ui.team_advice=group:Switch("Team advice (TP and supplies)",false)
 ui.pull_half=group:Switch("Attempt partial pull (experimental)",false)
 ui.missing_audio=group:Switch("Enemy missing sound",false)
 ui.missing_until=group:Slider("Enemy missing sound until (minute)",1,20,10)
@@ -1598,6 +1599,17 @@ local function pull_find(me,point,units,selected_box)
     if dist>1400 then return nil,"Подойди ближе к лагерю",watch end
     return target,nil,watch
 end
+local function wave_projection(sample,target,now)
+    local prev=sample.previous
+    local dt=prev and sample.at-prev.at or 0
+    if dt<=0 or dt>=1 or now-sample.at>=0.5 or optional(NPC.IsAttacking,sample.unit)==true then return end
+    local vx,vy=(sample.x-prev.x)/dt,(sample.y-prev.y)/dt
+    local speed=math.sqrt(vx*vx+vy*vy)
+    if speed<=100 or speed>=650 then return end
+    local t=((target.x-sample.x)*vx+(target.y-sample.y)*vy)/(speed*speed)
+    local x,y=sample.x+vx*t,sample.y+vy*t
+    return t,math.sqrt((target.x-x)^2+(target.y-y)^2),x,y,vx,vy,speed
+end
 local function update_camp_watch()
     local watch=pull.watch
     if not watch then return end
@@ -1606,9 +1618,18 @@ local function update_camp_watch()
     if now>watch.expires then pull.watch=nil; return end
     if now<(watch.next_check or -math.huge) then return end
     watch.next_check=now+0.5
-    local units=optional(NPCs and NPCs.GetAll)
-    if type(units)~="table" then watch.status="Список юнитов недоступен"; return end
+    watch.forecast=nil
+    watch.enemy_ward=false
+    local units=pull.cached_units
+    if not units or now>=pull.next_scan then units=optional(NPCs and NPCs.GetAll) end
+    if type(units)~="table" then
+        watch.warning=false; watch.last_time=nil; watch.cause=nil
+        watch.status="Список юнитов недоступен"; return
+    end
     local neutrals,blocker,ward=0,false,false
+    local hero_inside=false
+    local me=Heroes.GetLocal()
+    local can_identify_team=alive(me)
     for _,unit in pairs(units) do
         if pull_visible(unit) then
             local pos=Entity.GetAbsOrigin(unit)
@@ -1619,14 +1640,46 @@ local function update_camp_watch()
                     neutrals=neutrals+1
                 else
                     blocker=true
+                    hero_inside=hero_inside or optional(NPC.IsHero,unit)==true
                     local name=optional(NPC.GetUnitName,unit)
-                    if name=="npc_dota_observer_wards" or name=="npc_dota_sentry_wards" then ward=true end
+                    if name=="npc_dota_observer_wards" or name=="npc_dota_sentry_wards" then
+                        ward=true
+                        if can_identify_team and optional(Entity.IsSameTeam,unit,me)==false then watch.enemy_ward=true end
+                    end
                 end
             end
         end
     end
+    local time=optional(GameRules.GetDOTATime)
+    if time and time>=0 then
+        -- Only remember blockers observed across the minute boundary.
+        if time>=60 and watch.last_time and time>=watch.last_time and time-watch.last_time<=1.5
+            and math.floor(time/60)>math.floor(watch.last_time/60) then
+            watch.cause=watch.blocker_before
+        end
+        watch.last_time=time
+        watch.blocker_before=watch.enemy_ward and "вражеский вард" or ward and "вард" or hero_inside and "герой" or blocker and "юнит" or nil
+        local sec=time%30
+        if neutrals>0 and sec>=10 and sec<=18 then
+            local wave=0
+            for _,sample in pairs(pull.samples) do
+                local eta,offset=wave_projection(sample,watch.position,now)
+                if eta and eta>0 and eta<=8 and offset>=250 and offset<=1300 then wave=wave+1 end
+            end
+            watch.forecast=wave==0 and "проверяю движение волны"
+                or wave<3 and "вероятен частичный"
+                or neutrals<2 and "слабый лагерь" or "возможен полный"
+        end
+    end
     if neutrals>0 then
+        watch.cause=nil
         watch.status=("Лагерь занят: видно нейтралов (%d)"):format(neutrals)
+        watch.warning=false
+    elseif watch.cause then
+        watch.status="Перед спавном в боксе: "..watch.cause
+        watch.warning=true
+    elseif time and time>=0 and time<60 then
+        watch.status="Жди первого спавна в 1:00"
         watch.warning=false
     elseif blocker then
         watch.status=ward and "Нейтралов не видно; в спавн-боксе стоит вард"
@@ -1715,17 +1768,9 @@ local function pull_update()
         task.next_plan=now+0.15
         local best,best_time,best_drag,missing_path
         for _,sample in pairs(pull.samples) do
-            local prev=sample.previous
-            local dt=prev and sample.at-prev.at or 0
-            if not sample.ranged and dt>0 and dt<1 and now-sample.at<0.5
-                and optional(NPC.IsAttacking,sample.unit)~=true then
-                local vx,vy=(sample.x-prev.x)/dt,(sample.y-prev.y)/dt
-                local speed=math.sqrt(vx*vx+vy*vy)
-                if speed>100 and speed<650 then
-                    local dx,dy=targetpos.x-sample.x,targetpos.y-sample.y
-                    local time=(dx*vx+dy*vy)/(speed*speed)
-                    local px,py=sample.x+vx*time,sample.y+vy*time
-                    local offset=math.sqrt((targetpos.x-px)^2+(targetpos.y-py)^2)
+            if not sample.ranged then
+                local time,offset,px,py,vx,vy,speed=wave_projection(sample,targetpos,now)
+                if time then
                     local mydist=pull_distance(Entity.GetAbsOrigin(me),targetpos)
                     local range=(optional(NPC.GetAttackRange,me) or 150)+(optional(NPC.GetAttackRangeBonus,me) or 0)
                     local attack=optional(NPC.GetAttackAnimPoint,me) or 0.4
@@ -2219,6 +2264,70 @@ local function island_cleanup()
     island.activity=nil; island.widget=nil; island.task=nil; island.dismissed=nil
     island.widget_text=nil; island.activity_text=nil
 end
+local team_hint={next_check=0}
+local function team_advice(me,now)
+    if not ui.team_advice:Get() or not alive(me) then
+        team_hint.next_check=0; team_hint.tp=nil; team_hint.stock=nil
+        return
+    end
+    if now<team_hint.next_check then return team_hint.tp,team_hint.stock end
+    team_hint.next_check=now+1
+    team_hint.tp=nil; team_hint.stock=nil
+    local items={}
+    for slot=0,15 do
+        local item=optional(NPC.GetItemByIndex,me,slot)
+        local name=item and optional(Ability.GetName,item)
+        if name then items[name]=item end
+    end
+    local pos=Entity.GetAbsOrigin(me)
+    update_roster(me,GameRules.GetGameTime())
+    local core=chosen_carry(me)
+    local cp=alive(core) and Entity.GetAbsOrigin(core)
+    local threatened,invis,grouped=false,false,0
+    for _,h in pairs(optional(Heroes.GetAll) or {}) do
+        if pull_visible(h) and not optional(NPC.IsIllusion,h) then
+            local hp=Entity.GetAbsOrigin(h)
+            if Entity.IsSameTeam(me,h) then
+                if not same(h,me) and pull_distance(pos,hp)<850 then grouped=grouped+1 end
+            else
+                threatened=threatened or cp and pull_distance(cp,hp)<800
+                local name=optional(NPC.GetUnitName,h)
+                if pull_distance(pos,hp)<2200 and (name=="npc_dota_hero_riki" or name=="npc_dota_hero_clinkz"
+                    or name=="npc_dota_hero_bounty_hunter" or name=="npc_dota_hero_weaver") then invis=true end
+            end
+        end
+    end
+    local tp=items.item_tpscroll
+    if threatened and cp and pull_distance(pos,cp)>2200 and Entity.GetHealth(core)<Entity.GetMaxHealth(core)*0.45 then
+        for _,tower in pairs(optional(Towers and Towers.GetAll) or {}) do
+            if alive(tower) and Entity.IsSameTeam(me,tower) and pull_distance(cp,Entity.GetAbsOrigin(tower))<900 then
+                if tp and optional(Ability.IsReady,tp) and optional(Ability.IsCastable,tp,optional(NPC.GetMana,me)) then
+                    team_hint.tp="Кор под башней — можно помочь через TP"
+                elseif not tp then team_hint.stock="Для помощи кору нужен TP" end
+                break
+            end
+        end
+    end
+    local dispenser=items.item_ward_dispenser
+    local sentries=0
+    if dispenser then
+        local toggle=optional(Ability.GetToggleState,dispenser)
+        sentries=nil
+        if type(toggle)=="boolean" and Item then
+            if toggle then sentries=optional(Item.GetSecondaryCharges,dispenser)
+            else sentries=optional(Item.GetCurrentCharges,dispenser) end
+        end
+    end
+    team_hint.ward_stock=nil
+    if not team_hint.stock then
+        if pull.watch and pull.watch.enemy_ward and not items.item_ward_sentry and sentries==0 then
+            team_hint.stock="В боксе вражеский вард — возьми сентри"
+            team_hint.ward_stock=true
+        elseif invis and not items.item_dust then team_hint.stock="Рядом герой с инвизом — нужен Dust"
+        elseif grouped>=3 and not items.item_smoke_of_deceit then team_hint.stock="Команда собралась — пригодится Smoke" end
+    end
+    return team_hint.tp,team_hint.stock
+end
 local function island_update()
     local now=os.clock()
     if now<island.next_tick then return end
@@ -2320,7 +2429,7 @@ local function island_update()
             end
         end
     elseif not watched then island.camp_status=nil end
-    local match_time=GameRules.GetGameTime()
+    local match_time=optional(GameRules.GetDOTATime) or GameRules.GetGameTime()
     local seconds=match_time%60
     local current=math.floor(seconds)
     local window=current>=15 and current<18 or current>=45 and current<48
@@ -2330,11 +2439,11 @@ local function island_update()
     local clock_seconds=math.floor(math.max(0,match_time)%60)
     local hint
     if window then
-        hint=("Игра %02d:%02d · окно отвода сейчас — проверь волну"):format(minute,clock_seconds)
+        hint="Отвод сейчас"
     else
-        hint=("Игра %02d:%02d · отвод через 00:%02d"):format(minute,clock_seconds,math.ceil(countdown))
+        hint=("Отвод через %d с"):format(math.ceil(countdown))
     end
-    island_method(sdk,"SetSupportHint",hint)
+    local tp,stock=team_advice(me,now)
     local urgent=lane_alert.dive or lane_alert.enemy_pull
     if urgent and (urgent~=island.lane_warning or now>=(island.next_lane_warning or -math.huge)) then
         if now>=(island.next_lane_warning or -math.huge) and has("notify") then
@@ -2344,9 +2453,14 @@ local function island_update()
         end
     end
     island.lane_warning=urgent
-    local support_hint=urgent or watched and watched.warning and watched.status
-        or ui.lane_advisor:Get() and lane_advice.status or nil
-    island_method(sdk,"SetLaneAdvice",support_hint)
+    local task=tp or urgent or pull.task and pull.status
+        or watched and watched.warning and (watched.enemy_ward and team_hint.ward_stock and stock or watched.status)
+        or watched and match_time>=60 and (window or countdown<=5)
+            and (watched.forecast and (hint.." · "..watched.forecast) or hint)
+        or watched and watched.forecast
+        or stock or ui.lane_advisor:Get() and lane_advice.status
+    island_method(sdk,"SetSupportHint",task and ("Игра %02d:%02d"):format(minute,clock_seconds) or nil)
+    island_method(sdk,"SetLaneAdvice",task)
     local marker_position,marker_text
     if ui.pull:Get() and watched and not pull.selection then
         local base=watched.position
@@ -2531,7 +2645,7 @@ local function panel_draw()
         row(181,"Защищать только рядом с кором","Ограничение расстояния до врага",ui.nearby)
         stepper(244,"Дистанция кора до врага",ui.radius,200,2500,100,"")
         stepper(303,"Запас защиты",ui.margin,0,20,1,"%")
-        text("Входящий урон учитывается автоматически.",24,380,12,muted)
+        row(366,"Подсказки TP и расходников","Помощь кору, Dust, сентри и Smoke в островке",ui.team_advice)
     elseif panel.tab==3 then
         row(122,"Записывать причины отмены","Лог блокировок с ограничением частоты",ui.notices)
         text("DoT и Frostbite: прогноз меняется после лечения и диспела.",24,205,12,muted)
@@ -2984,9 +3098,21 @@ local function check_release()
             local finished=copy:close()
             if not saved or not finished then os.remove(tmp); return end
             if not os.rename(tmp,path) then
-                os.remove(tmp)
-                log("Автозамена недоступна. Установи новую версию вручную. Текущая копия сохранена.")
-                return
+                -- Some runtimes only support rename to an unused destination.
+                local previous=backup..".pending"
+                local pending=io.open(previous,"rb")
+                if pending then pending:close() end
+                if pending or not os.rename(path,previous) then
+                    os.remove(tmp); log("Замена недоступна. Текущая версия сохранена."); return
+                end
+                if not os.rename(tmp,path) then
+                    local restored=os.rename(previous,path)
+                    os.remove(tmp)
+                    log(restored and "Обновление отменено. Предыдущая версия восстановлена."
+                        or "Не удалось восстановить файл. Резервная копия: "..backup)
+                    return
+                end
+                os.remove(previous)
             end
             log("Установлена v"..version..". Вступит в силу при следующей загрузке скриптов.")
         end)
