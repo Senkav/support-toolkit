@@ -1,5 +1,5 @@
--- Support Helper v45: support modules and support-only status island.
-local RELEASE_VERSION=45
+-- Support Helper v47: support modules and support-only status island.
+local RELEASE_VERSION=47
 -- SECTION: SUPPORT
 local function load_support()
 -- Umbrella Lua API v2.0 + GLOBALS_API.md.
@@ -743,6 +743,8 @@ function script.OnPrepareUnitOrders(order)
     if ui.spells:Get() and is_cast
         and order.ability and same(Ability.GetOwner(order.ability), me) then
         if order.player and order.player ~= Players.GetLocal() then return true end
+        local name=Ability.GetName(order.ability)
+        if name=="item_ward_observer" or name=="item_ward_sentry" or name=="item_ward_dispenser" then return true end
         local target = nova_target(order.ability, order.position, me)
             or frostbite_target(order.ability, order.target, me)
             or direct_spell_target(order.ability, order.position, order.target, me)
@@ -929,119 +931,8 @@ end
 
 group:Label("VERSION "..RELEASE_VERSION.." - initialization complete")
 Log.Write("[Support Kill Guard v"..RELEASE_VERSION.."] Loaded. Menu: Scripts > Scripts > Support Kill Guard > Settings > Main")
--- Ward placement guard. Camp ownership comes only from known manager data;
--- neutral camp team numbers are never interpreted as map-side ownership.
-ui.wards = group:Switch("Ward placement guard", true)
-ui.ward_camps = ui.wards
-ui.ward_overlap = ui.wards
-ui.ward_overlap_block = ui.wards
-ui.ward_distance = group:Slider("Nearby ward warning distance", 100, 800, 350)
-local ward_state = {message="Установки вардов ещё не проверялись",allow_until=-math.huge,count=0}
-local function ward_point(p)
+local function valid_map_point(p)
     return p and type(p.x)=="number" and type(p.y)=="number"
-end
-local function ward_in_box(p,box)
-    return box and ward_point(box.min) and ward_point(box.max)
-        and p.x>=box.min.x-32 and p.x<=box.max.x+32
-        and p.y>=box.min.y-32 and p.y<=box.max.y+32
-end
-local function ward_check(order)
-    if not ui.wards:Get() or type(order)~="table"
-        or order.order~=Enum.UnitOrder.DOTA_UNIT_ORDER_CAST_POSITION
-        or not ward_point(order.position) or not order.ability then return end
-    local name=optional(Ability.GetName,order.ability)
-    if name~="item_ward_observer" and name~="item_ward_sentry" and name~="item_ward_dispenser" then return end
-    local me=Heroes.GetLocal()
-    if not alive(me) or not same(optional(Ability.GetOwner,order.ability),me)
-        or (order.player and not same(order.player,Players.GetLocal())) then return end
-    local now=GameRules.GetGameTime()
-    if now<ward_state.allow_until or (ui.bypass and ui.bypass:IsDown()) then
-        ward_state.message="Разрешена намеренная установка варда"
-        return true
-    end
-    local p=order.position
-    local warning,block,known_owner=nil,false,false
-    local team=optional(Entity.GetTeamNum,me)
-    local manager=JungleCampsManager
-    if ui.ward_camps:Get() and type(manager)=="table" and type(manager.camps)=="table" then
-        for _,camp in pairs(manager.camps) do
-            if ward_in_box(p,camp.box) then
-                local owner=tonumber(camp.team_)
-                if owner and team and owner==team then
-                    warning,block,known_owner="Вард заблокирует лагерь вашей команды",true,true
-                    break
-                elseif owner and team and owner~=team then known_owner=true end
-            end
-        end
-    end
-    if ui.ward_camps:Get() and not known_owner then
-        local camps=optional(Camps and Camps.GetAll)
-        for _,camp in pairs(type(camps)=="table" and camps or {}) do
-            if ward_in_box(p,optional(Camp and Camp.GetCampBox,camp)) then
-                warning="Вард внутри лагеря; принадлежность неизвестна"
-                -- Warn only: intentional enemy camp blocks must remain possible.
-                break
-            end
-        end
-    end
-    -- Self Play uses toggle=true for observer and false for sentry. If the
-    -- toggle is unavailable, do not infer the selected ward from charges.
-    local unit_name=name=="item_ward_observer" and "npc_dota_observer_wards"
-        or name=="item_ward_sentry" and "npc_dota_sentry_wards" or nil
-    if name=="item_ward_dispenser" then
-        local selected=optional(Ability.GetToggleState,order.ability)
-        if selected==true then unit_name="npc_dota_observer_wards"
-        elseif selected==false then unit_name="npc_dota_sentry_wards" end
-    end
-    if not block and ui.ward_overlap:Get() then
-        local units=optional(NPCs and NPCs.GetAll)
-        for _,unit in pairs(type(units)=="table" and units or {}) do
-            if alive(unit) and Entity.IsSameTeam(unit,me)
-                and (optional(NPC.GetUnitName,unit)=="npc_dota_observer_wards"
-                    or optional(NPC.GetUnitName,unit)=="npc_dota_sentry_wards") then
-                local origin=optional(Entity.GetAbsOrigin,unit)
-                if ward_point(origin) then
-                    local dx,dy=p.x-origin.x,p.y-origin.y
-                    local dz=math.abs((p.z or 0)-(origin.z or 0))
-                    if dx*dx+dy*dy<=ui.ward_distance:Get()^2 and dz<=64 then
-                        warning="Рядом уже стоит союзный обс или сентри"
-                        block=ui.ward_overlap_block:Get()
-                        break
-                    end
-                end
-            end
-        end
-    end
-    ward_state.message=warning or (name=="item_ward_dispenser" and not unit_name
-        and "Тип объединённого варда недоступен; проверены лагеря"
-        or "Опасной установки по доступным данным не найдено")
-    if warning then
-        ward_state.count=ward_state.count+1
-        status((block and "WARD BLOCKED: " or "WARD WARNING: ")..warning,4)
-        if ui.notices:Get() and now>=(ward_state.log_at or -math.huge) then
-            ward_state.log_at=now+0.5
-            Log.Write("[Support Helper] "..ward_state.message)
-        end
-    end
-    return not block
-end
-local ward_order_handler=script.OnPrepareUnitOrders
-function script.OnPrepareUnitOrders(order)
-    local ok,allow=pcall(ward_check,order)
-    if not ok then
-        ward_state.message="Ошибка проверки варда: "..tostring(allow)
-        return ward_order_handler(order)
-    end
-    -- Allowed ward casts must not fall through into generic damage guards.
-    if allow~=nil then return allow end
-    return ward_order_handler(order)
-end
-local ward_game_end=script.OnGameEnd
-function script.OnGameEnd()
-    ward_state.allow_until,ward_state.log_at=-math.huge,nil
-    ward_state.message="Установки вардов ещё не проверялись"
-    ward_state.count=0
-    ward_game_end()
 end
 
 -- Standalone window; native menu widgets remain the single source of settings.
@@ -1258,7 +1149,7 @@ local function camp_catalog()
     local entries={}
     for _,camp in pairs(optional(Camps and Camps.GetAll) or {}) do
         local box=optional(Camp and Camp.GetCampBox,camp)
-        if box and ward_point(box.min) and ward_point(box.max) then
+        if box and valid_map_point(box.min) and valid_map_point(box.max) then
             entries[#entries+1]={box=box,position=Vector((box.min.x+box.max.x)/2,
                 (box.min.y+box.max.y)/2,box.min.z or 0)}
         end
@@ -1348,28 +1239,44 @@ register_update("enemy_missing_sound",function()
     local ok,err=pcall(missing_alert_update)
     if not ok then missing_alert.status="Ошибка проверки отсутствия: "..tostring(err) end
 end)
+local function pull_window(clock)
+    local sec=clock%30
+    local active=sec>=15 and sec<18
+    local countdown=(15-sec)%30
+    return active,countdown,clock>=60 and (active or countdown<=5)
+end
 local function lane_alert_update()
     local now=GameRules.GetGameTime()
     if not ui.pull:Get() then
+        lane_alert.stay=nil; lane_alert.core=nil; lane_alert.hit_at=nil
         lane_alert.dive=nil; lane_alert.enemy_pull=nil; lane_alert.candidate=nil; lane_alert.since=nil
         lane_alert.hits={}
         return
     end
     if optional(GameRules.IsPaused) or now<lane_alert.next_check then return end
     lane_alert.next_check=now+0.3
+    lane_alert.stay=nil
     lane_alert.dive=nil; lane_alert.enemy_pull=nil
     local me=Heroes.GetLocal()
-    if not alive(me) then lane_alert.candidate=nil; lane_alert.since=nil; return end
+    if not alive(me) then lane_alert.candidate=nil; lane_alert.since=nil; lane_alert.core=nil; lane_alert.hit_at=nil; return end
     update_roster(me,now)
     local core=chosen_carry(me)
+    if not same(core,lane_alert.core) or not alive(core) then lane_alert.hit_at=nil end
+    lane_alert.core=core
     local heroes=optional(Heroes.GetAll) or {}
     if alive(core) and not same(core,me) then
         local maxhp=optional(Entity.GetMaxHealth,core)
         local pos=Entity.GetAbsOrigin(core)
-        if type(maxhp)=="number" and maxhp>0 and Entity.GetHealth(core)/maxhp<=0.4
-            and pull_distance(pos,Entity.GetAbsOrigin(me))<=3000 then
+        local distance=pull_distance(pos,Entity.GetAbsOrigin(me))
+        local possible_dive=type(maxhp)=="number" and maxhp>0 and Entity.GetHealth(core)/maxhp<=0.4 and distance<=3000
+        local clock=optional(GameRules.GetDOTATime) or now
+        local _,_,near_window=pull_window(clock)
+        local pre_pull=pull.selection and near_window
+            and (not pull.task or pull.task.phase=="wait") and distance<=1000
+            and lane_alert.hit_at and now>=lane_alert.hit_at and now-lane_alert.hit_at<=3
+        if possible_dive or pre_pull then
             local near_t1=false
-            for _,tower in pairs(optional(Towers and Towers.GetAll) or {}) do
+            for _,tower in pairs(possible_dive and optional(Towers and Towers.GetAll) or {}) do
                 local name=optional(NPC.GetUnitName,tower)
                 if alive(tower) and Entity.IsSameTeam(tower,core) and type(name)=="string"
                     and name:find("tower1_",1,true) and pull_distance(pos,Entity.GetAbsOrigin(tower))<=1100 then
@@ -1378,7 +1285,7 @@ local function lane_alert_update()
             end
             local enemies,defenders=0,0
             for _,hero in pairs(heroes) do
-                if pull_visible(hero) and not optional(NPC.IsIllusion,hero)
+                if pull_visible(hero) and optional(NPC.IsIllusion,hero)==false
                     and pull_distance(pos,Entity.GetAbsOrigin(hero))<=1000 then
                     if Entity.IsSameTeam(hero,core) then
                         if not same(hero,core) and not same(hero,me) then defenders=defenders+1 end
@@ -1388,11 +1295,15 @@ local function lane_alert_update()
             if near_t1 and enemies>=2 and enemies>defenders+1 then
                 lane_alert.dive="Возможен дайв на кора под Т1 — не уходи на отвод"
             end
+            if pre_pull and enemies>=2 and defenders==0 then
+                lane_alert.stay="Отложи отвод · кора бьют"
+            end
         end
     end
     -- Enemy lane creeps fighting neutrals at a camp are stronger evidence than
     -- a hero merely farming it. Require two creeps and a stable observation.
-    local units=optional(NPCs and NPCs.GetAll) or {}
+    local units=pull.cached_units
+    if not units or now>=pull.next_scan then units=optional(NPCs and NPCs.GetAll) or {} end
     local origin=Entity.GetAbsOrigin(me)
     local candidates={}
     for _,unit in pairs(units) do
@@ -1405,7 +1316,7 @@ local function lane_alert_update()
     if #candidates>=2 then
         for _,entry in ipairs(camp_catalog()) do
             local box=entry.box
-            if box and ward_point(box.min) and ward_point(box.max) then
+            if box and valid_map_point(box.min) and valid_map_point(box.max) then
                 local cx,cy=(box.min.x+box.max.x)/2,(box.min.y+box.max.y)/2
                 local count,fighting=0,false
                 for _,creep in ipairs(candidates) do
@@ -1441,6 +1352,7 @@ register_update("lane_alerts",function()
     end
     local ok,err=pcall(lane_alert_update)
     if not ok then
+        lane_alert.stay=nil
         lane_alert.dive=nil; lane_alert.enemy_pull=nil; lane_alert.candidate=nil; lane_alert.since=nil
         report_error("Предупреждения линии",err)
     end
@@ -1451,6 +1363,12 @@ function script.OnEntityHurt(data)
     if not ui.pull:Get() or type(data)~="table" or type(data.damage)~="number" or data.damage<=0 then return end
     local source,target=data.source,data.target
     local me=Heroes.GetLocal()
+    if lane_alert.core and same(target,lane_alert.core)
+        and alive(me) and alive(target) and pull_visible(source)
+        and optional(Entity.IsHero,source)==true and optional(NPC.IsIllusion,source)==false
+        and not Entity.IsSameTeam(source,me) then
+        lane_alert.hit_at=GameRules.GetGameTime()
+    end
     if alive(me) and pull_visible(source) and pull_visible(target)
         and optional(NPC.IsLaneCreep,source)==true and not Entity.IsSameTeam(source,me)
         and optional(NPC.IsNeutral,target)==true and optional(NPC.IsCreep,target)==true then
@@ -1460,6 +1378,7 @@ function script.OnEntityHurt(data)
 end
 local lane_alert_end=script.OnGameEnd
 function script.OnGameEnd()
+    lane_alert.stay=nil; lane_alert.core=nil; lane_alert.hit_at=nil
     lane_alert.dive=nil; lane_alert.enemy_pull=nil; lane_alert.candidate=nil; lane_alert.since=nil
     lane_alert.next_check=-math.huge
     lane_alert.hits={}
@@ -1659,8 +1578,8 @@ local function update_camp_watch()
         end
         watch.last_time=time
         watch.blocker_before=watch.enemy_ward and "вражеский вард" or ward and "вард" or hero_inside and "герой" or blocker and "юнит" or nil
-        local sec=time%30
-        if neutrals>0 and sec>=10 and sec<=18 then
+        local _,_,near_window=pull_window(time)
+        if neutrals>0 and near_window then
             local wave=0
             for _,sample in pairs(pull.samples) do
                 local eta,offset=wave_projection(sample,watch.position,now)
@@ -2247,7 +2166,7 @@ end
 ui.island=group:Switch("Compact support island",true)
 ui.island:ToolTip("Compact support status, ward warnings and pull progress.")
 local island={sdk=nil,widget=nil,activity=nil,task=nil,dismissed=nil,next_tick=-math.huge,
-    next_alert=-math.huge,next_camp_alert=-math.huge,next_start=-math.huge,ward_count=ward_state.count,status="Островок не найден",
+    next_camp_alert=-math.huge,next_start=-math.huge,status="Островок не найден",
     hint_text=nil,marker_text=nil}
 local function island_method(handle,name,...)
     if not handle then return false end
@@ -2342,12 +2261,11 @@ local function island_update()
             island_cleanup()
         end
         island.sdk=nil
-        island.ward_count=ward_state.count
         island.status=ui.island:Get() and "Островок не найден / API несовместим" or "Интеграция выключена"
         return
     end
     if island.sdk~=sdk then
-        island_cleanup(); island.sdk=sdk; island.ward_count=ward_state.count
+        island_cleanup(); island.sdk=sdk
         island.next_start=-math.huge; island.next_widget=-math.huge
     end
     island.status="Островок подключён"
@@ -2370,23 +2288,13 @@ local function island_update()
             else island.widget=nil; island.next_widget=now+10 end
         end
     end
-    if ward_state.count~=island.ward_count then
-        island.ward_count=ward_state.count
-        if now>=island.next_alert and has("notify") then
-            island.next_alert=now+4
-            -- No backlog: an old placement warning is not useful later.
-            local success,id,reason=pcall(sdk.Notify,{app="Support Helper",title="Проверь установку варда",
-                body=ward_state.message,icon="bell",tint="orange",level="active",sound=false,duration=3})
-            if not success or id==nil then island.status="Уведомление не показано: "..tostring(reason or id) end
-        end
-    end
     local choices={}
     island.choice_cache=island.choice_cache or {}
     local me=Heroes.GetLocal()
     if ui.pull:Get() and alive(me) then
         for _,entry in ipairs(camp_catalog()) do
             local box=entry.box
-            if box and ward_point(box.min) and ward_point(box.max) then
+            if box and valid_map_point(box.min) and valid_map_point(box.max) then
                 local pos=entry.position
                 if pull_distance(pos,Entity.GetAbsOrigin(me))<2200 then
                     local selected=pull.selection and pull_distance(pos,pull.selection)<1 or false
@@ -2430,11 +2338,7 @@ local function island_update()
         end
     elseif not watched then island.camp_status=nil end
     local match_time=optional(GameRules.GetDOTATime) or GameRules.GetGameTime()
-    local seconds=match_time%60
-    local current=math.floor(seconds)
-    local window=current>=15 and current<18 or current>=45 and current<48
-    local next_mark=current<15 and 15 or current<45 and 45 or 75
-    local countdown=next_mark-seconds
+    local window,countdown,near_window=pull_window(match_time)
     local minute=math.floor(math.max(0,match_time)/60)
     local clock_seconds=math.floor(math.max(0,match_time)%60)
     local hint
@@ -2453,9 +2357,9 @@ local function island_update()
         end
     end
     island.lane_warning=urgent
-    local task=tp or urgent or pull.task and pull.status
+    local task=tp or lane_alert.dive or lane_alert.stay or lane_alert.enemy_pull or pull.task and pull.status
         or watched and watched.warning and (watched.enemy_ward and team_hint.ward_stock and stock or watched.status)
-        or watched and match_time>=60 and (window or countdown<=5)
+        or watched and near_window
             and (watched.forecast and (hint.." · "..watched.forecast) or hint)
         or watched and watched.forecast
         or stock or ui.lane_advisor:Get() and lane_advice.status
@@ -2506,7 +2410,7 @@ end
 register_update("island",island_update)
 local island_end=script.OnGameEnd
 function script.OnGameEnd()
-    island_cleanup(); island.ward_count=0; island.next_tick=-math.huge
+    island_cleanup(); island.next_tick=-math.huge
     island.choice_cache={}
     island_method(SupportHelperIsland,"SetSupportHint",nil)
     island_method(SupportHelperIsland,"SetCampMarker",nil,nil)
@@ -2622,7 +2526,7 @@ local function panel_draw()
     end)
     text("X",606,20,18,muted)
     button(594,8,38,42,function() ui.window:Set(false); panel.drag=nil end)
-    for i,label in ipairs({"Защита","Настр.","Диагн.","Варды","Опыт","Дальн.","Реген","Отвод","Денай"}) do
+    for i,label in ipairs({"Защита","Настр.","Диагн.","Опыт","Дальн.","Реген","Отвод","Денай"}) do
         local tab=i
         local x=20+(i-1)*67
         rect(x,75,63,34,panel.tab==i and Color(47,92,93,255) or Color(31,40,55,255),6)
@@ -2660,26 +2564,17 @@ local function panel_draw()
         lines(state.last_error or "Ошибок обработчиков не зафиксировано",372)
         text(island.status,24,415,12,muted)
     elseif panel.tab==4 then
-        row(122,"Защита установки вардов","Свой лагерь + соседние союзные обс и сентри",ui.wards)
-        stepper(183,"Радиус проверки соседних вардов",ui.ward_distance,100,800,50,"")
-        text("Один переключатель включает обе проверки.",24,265,12,muted)
-        text("Неизвестная принадлежность лагеря: предупреждение.",24,290,12,muted)
-        rect(20,368,600,30,Color(47,92,93,255),6)
-        text("Разрешить намеренную установку на 10 секунд",34,376,13)
-        button(20,368,600,30,function() ward_state.allow_until=GameRules.GetGameTime()+10 end)
-        text(ward_state.message,24,410,12,muted)
-    elseif panel.tab==5 then
         row(122,"Контроль опыта","Показывает общих крипов рядом с тобой и кором",ui.xp)
         stepper(185,"Радиус опыта",ui.xp_radius,1000,2000,50,"")
         text(xp.message,24,265,14,green)
         text("Опыт делится при смерти крипа; положение может измениться.",24,300,12,muted)
         text("Отходить или оставаться рядом с кором решаешь ты.",24,322,12,muted)
-    elseif panel.tab==6 then
+    elseif panel.tab==5 then
         row(122,"Помощь с дальником","Подсказка с учётом прогнозируемого урона",ui.ranged_helper)
         text(ranged.message,24,265,14,green)
         text("Подсказка учитывает прогноз урона и дальность кора.",24,300,12,muted)
         text("Ситуация и действия других игроков могут измениться.",24,325,12,muted)
-    elseif panel.tab==7 then
+    elseif panel.tab==6 then
         row(122,"Помощник по расходникам","Показывает ресурсы выбранного кора",ui.regen_helper)
         stepper(185,"Напоминать о здоровье ниже",ui.regen_hp,20,90,5,"%")
         stepper(244,"Напоминать о мане ниже",ui.regen_mana,10,90,5,"%")
@@ -2687,14 +2582,14 @@ local function panel_draw()
         text(regen.supplies,24,342,12,muted)
         text(regen.detail,24,368,12,muted)
         text(regen.storage or "",24,390,12,muted)
-    elseif panel.tab==8 then
+    elseif panel.tab==7 then
         row(122,"Линия и отводы","Выбор кемпа, его состояние и равновесие линии",ui.pull)
         row(183,"Половинный отвод (тест)","Тайминг позже; зависит от нейтралов и рельефа",ui.pull_half)
         row(244,"Звук, если враг пропал с линии","После 7 секунд вне обзора, один сигнал на героя",ui.missing_audio)
         stepper(305,"Звуки до игровой минуты",ui.missing_until,1,20,1," мин")
         text(missing_alert.status,24,365,12,green)
         text(pull.status,24,389,12,green)
-        text(lane_alert.dive or lane_alert.enemy_pull or lane_advice.status,24,411,11,muted)
+        text(lane_alert.dive or lane_alert.stay or lane_alert.enemy_pull or lane_advice.status,24,411,11,muted)
     else
         row(122,"Попытка деная нейтралами","Низкий HP + прогноз смерти или сильный входящий урон",ui.neutral_deny)
         stepper(185,"Максимум здоровья для попытки",ui.deny_hp,5,40,5,"%")
