@@ -1,5 +1,5 @@
--- Support Helper v68: support modules and support-only status island.
-local RELEASE_VERSION=68
+-- Support Helper v69: support modules and support-only status island.
+local RELEASE_VERSION=69
 -- SECTION: SUPPORT
 local function load_support()
 -- Umbrella Lua API v2.0 + GLOBALS_API.md.
@@ -26,7 +26,7 @@ local ui = {
     lane = group:Switch("Leave reachable lane last hits to carry", true),
 }
 ui.attacks=ui.enabled; ui.spells=ui.enabled
-ui.status=calculation_policy; ui.frostbite=calculation_policy; ui.incoming=calculation_policy
+ui.frostbite=calculation_policy; ui.incoming=calculation_policy
 -- Native builds may require an explicit default key even though the docs call
 -- it optional. Failure of this optional widget must not abort script loading.
 local bind_ok, bind_result = pcall(function()
@@ -45,7 +45,7 @@ ui.lane:ToolTip("Leave a lane creep to the selected carry only if they can reach
 local ID = "support_kill_guard"
 local state = { choices = {}, roster = "", refresh = -math.huge, next_check = -math.huge,
     stopped_until = -math.huge, warning = false, message = "Waiting for game update", pending = nil,
-    order_count = 0, order_info = "No orders received", spell_info = "No CM spell check yet",
+    order_count = 0, order_info = "No orders received",
     last_reason = "No cancellation yet",
     hooks = {}, hooks_active = true }
 
@@ -165,6 +165,22 @@ local function lethal(hp, damage)
         and damage > 0 and hp <= damage * (1 + ui.margin:Get() / 100)
 end
 
+local function record_block(target, reason, action)
+    local now = GameRules.GetGameTime()
+    reason = reason or "Защита добивания"
+    state.last_block = "Отмена · " .. reason
+    state.block_until = now + 2.5
+    if ui.notices:Get() and now >= (state.next_block_log or -math.huge) then
+        state.next_block_log = now + 0.5
+        local carry = chosen_carry(Heroes.GetLocal())
+        local carry_name = carry and optional(NPC.GetUnitName, carry) or "unknown"
+        local target_name = optional(NPC.GetUnitName, target) or "unknown"
+        local details = reason == "Атака прервала бы сон" and "" or (" | " .. state.last_reason)
+        Log.Write("[Support Kill Guard] " .. action .. " | " .. reason .. " | target=" .. target_name
+            .. " | carry=" .. carry_name .. details)
+    end
+end
+
 local function stop(me, target, kind, now)
     if now < state.stopped_until then return end
     local player = Players.GetLocal()
@@ -175,10 +191,7 @@ local function stop(me, target, kind, now)
         nil, Vector(0, 0, 0), nil,
         Enum.PlayerOrderIssuer.DOTA_ORDER_ISSUER_PASSED_UNIT_ONLY,
         me, false, false, false, true, ID)
-    if ui.notices:Get() then
-        Log.Write("[Support Kill Guard] Cancelled " .. kind .. " on " .. NPC.GetUnitName(target)
-            .. " | " .. state.last_reason)
-    end
+    record_block(target, kind == "Не буди цель" and "Атака прервала бы сон" or state.block_reason, kind)
 end
 
 local function magical_damage(raw, target, caster)
@@ -527,11 +540,13 @@ should_cancel = function(target, me, damage, impact, now, events, dp, creep)
     if not incoming_lethal(target, me, damage, impact, now, events, dp) then return false end
     local hp = future_health(target, me, impact, events, dp, now)
     if not creep and hp <= 0 then
+        state.block_reason = "Цель уже добивает входящий урон"
         state.last_reason = "Already lethal incoming damage | " .. state.last_reason
         return true
     end
     if creep then
         if not core_can_finish(target, me, impact, now, events, dp) then return false end
+        state.block_reason = "Кор успевает добить крипа"
         state.last_reason = "Lane creep for carry | " .. state.last_reason
         return true
     end
@@ -540,6 +555,7 @@ should_cancel = function(target, me, damage, impact, now, events, dp, creep)
         state.last_reason = "Allowed: carry cannot finish | " .. state.last_reason
         return false
     end
+    state.block_reason = "Добивающий удар оставлен кору"
     return true
 end
 
@@ -564,8 +580,6 @@ local function frostbite_target(ability, target, me)
     if not damage then return end
     local now = GameRules.GetGameTime()
     local events, dp = prediction_events(target, now)
-    local hp = future_health(target, me, now + duration, events, dp, now)
-    state.spell_info = string.format("Frostbite: HP %.0f / estimated total %.0f over %.2fs", hp, damage, duration)
     if should_cancel(target, me, damage, now + duration, now, events, dp) then return target end
 end
 
@@ -575,12 +589,10 @@ local function nova_target(ability, pos, me)
     if not ability or not pos or Ability.GetName(ability) ~= "crystal_maiden_crystal_nova" then return end
     local raw = special(ability, "nova_damage")
     local radius = special(ability, "radius")
-    state.spell_info = "Nova: raw=" .. tostring(raw) .. " radius=" .. tostring(radius)
     if type(raw) ~= "number" or raw <= 0 or type(radius) ~= "number" or radius <= 0 then
         status("Crystal Nova damage/radius unavailable")
         return
     end
-    local checked = 0
     for _, target in ipairs(Heroes.GetAll()) do
         if protect(target, me) and Entity.GetAbsOrigin(target):Distance2D(pos) <= radius
             and not NPC.HasState(target, Enum.ModifierState.MODIFIER_STATE_MAGIC_IMMUNE)
@@ -591,13 +603,9 @@ local function nova_target(ability, pos, me)
             local now = GameRules.GetGameTime()
             local impact = now + Ability.GetCastPoint(ability)
             local events, dp = prediction_events(target, now)
-            local hp = future_health(target, me, impact, events, dp, now)
-            checked = checked + 1
-            state.spell_info = string.format("Nova: HP %.0f / estimated damage %.0f / radius %.0f", hp, damage, radius)
             if should_cancel(target, me, damage, impact, now, events, dp) then return target end
         end
     end
-    if checked == 0 then state.spell_info = state.spell_info .. " / no eligible enemy in area" end
 end
 
 local function lane_spell_target(ability, pos, target, me)
@@ -785,6 +793,7 @@ function script.OnPrepareUnitOrders(order)
             or direct_spell_target(order.ability, order.position, order.target, me)
             or lane_spell_target(order.ability, order.position, order.target, me)
         if target then
+            record_block(target, state.block_reason, name)
             status("BLOCKED " .. Ability.GetName(order.ability), 2)
             return false
         end
@@ -795,7 +804,11 @@ function script.OnPrepareUnitOrders(order)
     end
     if not ui.attacks:Get() or order.order ~= Enum.UnitOrder.DOTA_UNIT_ORDER_ATTACK_TARGET
         or not local_order(order, me) then return true end
-    if allied_sleep(order.target,me) then status("Не буди цель",2); return false end
+    if allied_sleep(order.target,me) then
+        record_block(order.target, "Атака прервала бы сон", "attack")
+        status("Не буди цель",2)
+        return false
+    end
     if not protect(order.target, me) and not (ui.lane:Get() and lane_creep(order.target, me)) then
         state.attack_target, state.attack_windup = nil, nil
         return true
@@ -814,6 +827,7 @@ function script.OnPrepareUnitOrders(order)
     local events, dp = prediction_events(order.target, now)
     if should_cancel(order.target, me, damage, now + math.min(2, delay), now, events, dp,
         lane_creep(order.target, me)) then
+        record_block(order.target, state.block_reason, "attack")
         status("BLOCKED lethal attack order", 2)
         return false
     end
@@ -828,54 +842,25 @@ function script.OnGameEnd()
     state.pending = nil
     state.attack_target, state.attack_windup = nil, nil
     state.message_until = -math.huge
+    state.last_block, state.block_reason = nil, nil
     state.last_reason = "No cancellation yet"
     status("Waiting for game update")
     ui.carry:Update({ "Auto: highest allied net worth" }, 0)
     ui.carry:Set(0)
 end
 
-function script.OnDraw()
-    if not ui.status:Get() then return end
-    if not state.font then state.font = Render.LoadFont("Arial", Enum.FontCreate.FONTFLAG_ANTIALIAS, 500) end
-    Render.Text(state.font, 16, "Support Kill Guard v"..RELEASE_VERSION..": " .. state.message,
-        Vec2(30, 220), Color(255, 220, 120, 255))
-    Render.Text(state.font, 14, "Orders: " .. tostring(state.order_count) .. " / " .. state.order_info,
-        Vec2(30, 242), Color(230, 230, 230, 255))
-    Render.Text(state.font, 14, state.spell_info, Vec2(30, 262), Color(230, 230, 230, 255))
-    Render.Text(state.font, 13, state.last_reason, Vec2(30, 282), Color(180, 230, 180, 255))
-    if state.last_error then
-        Render.Text(state.font, 14, state.last_error, Vec2(30, 302), Color(255, 100, 100, 255))
-    end
-end
-
--- Surface actual runtime failures on screen. A stale debug.log must not leave
--- the user with an enabled switch and silently failing callbacks.
 local function report_error(where, err)
     local message = where .. ": " .. tostring(err)
     if state.last_error ~= message then Log.Write("[Support Kill Guard] " .. message) end
     state.last_error = message
-    status("Runtime error; see red diagnostic line", 5)
+    status("Runtime error; see log", 5)
 end
 
 local order_handler = script.OnPrepareUnitOrders
 function script.OnPrepareUnitOrders(order)
     if type(order) ~= "table" then return true end
-    state.order_count = state.order_count + 1
-    local ok, result = pcall(function()
-        local name = order.ability and Ability.GetName(order.ability) or "no ability"
-        state.order_info = "type=" .. tostring(order.order) .. " / " .. name
-            .. " / nearby=" .. tostring(ui.nearby:Get())
-        return order_handler(order)
-    end)
+    local ok, result = pcall(order_handler, order)
     if not ok then report_error("OnPrepareUnitOrders", result); return true end
-    if result == false then
-        state.order_info = state.order_info .. " / BLOCKED"
-        local now = GameRules.GetGameTime()
-        if ui.notices:Get() and now >= (state.next_block_log or -math.huge) then
-            state.next_block_log = now + 0.5
-            Log.Write("[Support Kill Guard] " .. state.order_info .. " | " .. state.last_reason)
-        end
-    end
     return result
 end
 
@@ -3452,6 +3437,7 @@ local function island_update()
     local plan=map_plan and map_plan.task
     if ui.map_plan and ui.map_plan:Get() and match_time>=600 then tp=nil end
     local task=plan and plan.score>=90 and plan.label or tp or lane_alert.dive or lane_alert.stay or lane_alert.enemy_pull
+        or state.last_block and GameRules.GetGameTime() < state.block_until and state.last_block
         or plan and plan.score>10 and plan.label
         or watched and (watched.self_block or watched.tactical or watched.result or watched.ally_pull) or pull.task and pull.status
         or watched and watched.warning and (watched.enemy_ward and team_hint.ward_stock and stock or watched.status)
@@ -3514,204 +3500,7 @@ function script.OnGameEnd()
     island_method(SupportHelperIsland,"SetCampMarker",nil,nil)
     island_end()
 end
-local panel = {tab=1, buttons={}, x=nil, y=nil, drag=nil, pressed=false}
-panel.fit_cache={}; panel.fit_count=0
-ui.window = group:Switch("Open Support Helper window", true)
-local key_ok, key = pcall(function() return group:Bind("Support Helper window key", Enum.ButtonCode.KEY_NONE) end)
-if key_ok then ui.window_key = key end
-local function config_read(name, default)
-    return optional(Config and Config.ReadInt, "SupportKillGuardWindow", name, default) or default
-end
-local function save_position()
-    optional(Config and Config.WriteInt, "SupportKillGuardWindow", "x", math.floor(panel.x or 0))
-    optional(Config and Config.WriteInt, "SupportKillGuardWindow", "y", math.floor(panel.y or 0))
-end
-local function panel_cursor()
-    local x,y=Input.GetCursorPos()
-    return x,y
-end
-local function inside(x,y,w,h)
-    local mx,my=panel_cursor()
-    return mx>=x and mx<=x+w and my>=y and my<=y+h
-end
-local function panel_hit()
-    return ui.window:Get() and panel.x and panel.s
-        and inside(panel.x,panel.y,640*panel.s,490*panel.s)
-end
-local function panel_draw()
-    if ui.window_key and optional(ui.window_key.IsPressed, ui.window_key)
-        and not optional(Input.IsInputCaptured) then
-        ui.window:Set(not ui.window:Get())
-    end
-    panel.buttons={}
-    if not ui.window:Get() then panel.drag=nil; return end
-    local screen=Render.ScreenSize()
-    local s=math.max(0.45,math.min(1.35,screen.x/700,screen.y/550))
-    panel.s=s
-    if not panel.x then
-        panel.x=config_read("x",math.floor((screen.x-640*s)/2))
-        panel.y=config_read("y",math.floor((screen.y-490*s)/2))
-    end
-    if panel.drag then
-        if Input.IsKeyDown(Enum.ButtonCode.KEY_MOUSE1,true) then
-            local mx,my=panel_cursor()
-            panel.x,panel.y=mx-panel.drag.x,my-panel.drag.y
-        else panel.drag=nil; save_position() end
-    end
-    panel.x=math.max(0,math.min(screen.x-640*s,panel.x))
-    panel.y=math.max(0,math.min(screen.y-490*s,panel.y))
-    if not panel.font then panel.font=Render.LoadFont("Arial",Enum.FontCreate.FONTFLAG_ANTIALIAS,500) end
-    local function point(x,y) return Vec2(panel.x+x*s,panel.y+y*s) end
-    local function rect(x,y,w,h,color,r)
-        Render.FilledRect(point(x,y),point(x+w,y+h),color,(r or 0)*s,
-            Enum.DrawFlags and (r and Enum.DrawFlags.RoundCornersAll or Enum.DrawFlags.None) or 0)
-    end
-    local white,muted=Color(231,237,246,255),Color(151,167,188,255)
-    local green=Color(103,220,168,255)
-    local function text(str,x,y,size,color,width)
-        str=tostring(str)
-        size=size or 14
-        local available=(width or (616-x))*s
-        local key=str.."|"..tostring(size).."|"..tostring(available).."|"..tostring(s)
-        local cached=panel.fit_cache[key]
-        if cached then Render.Text(panel.font,cached.size*s,cached.text,point(x,y),color or white); return end
-        local measured=optional(Render.TextSize,panel.font,size*s,str)
-        if measured and measured.x and measured.x>available then
-            size=math.max(10,math.min(size,size*available/measured.x))
-            measured=optional(Render.TextSize,panel.font,size*s,str)
-            while measured and measured.x and measured.x>available and #str>0 do
-                local last=utf8 and utf8.offset(str,-1) or #str
-                str=str:sub(1,(last or #str)-1)
-                measured=optional(Render.TextSize,panel.font,size*s,str.."...")
-            end
-            str=str.."..."
-        end
-        if panel.fit_count>=128 then panel.fit_cache={}; panel.fit_count=0 end
-        panel.fit_cache[key]={size=size,text=str}; panel.fit_count=panel.fit_count+1
-        Render.Text(panel.font,size*s,str,point(x,y),color or white)
-    end
-    local function button(x,y,w,h,action)
-        panel.buttons[#panel.buttons+1]={x=panel.x+x*s,y=panel.y+y*s,w=w*s,h=h*s,action=action}
-    end
-    local function row(y,label,hint,widget)
-        rect(20,y,600,54,Color(31,40,55,255),7)
-        text(label,34,y+8,15,nil,510)
-        text(hint,34,y+31,12,muted,510)
-        local on=widget:Get()
-        rect(558,y+15,45,24,on and Color(52,133,106,255) or Color(64,75,91,255),10)
-        rect(on and 582 or 561,y+18,18,18,white,8)
-        button(20,y,600,54,function() widget:Set(not widget:Get()) end)
-    end
-    local function stepper(y,label,widget,minimum,maximum,step,suffix)
-        rect(20,y,600,50,Color(31,40,55,255),7)
-        text(label,34,y+15,14)
-        text(tostring(widget:Get())..(suffix or ""),440,y+15,14,green)
-        for _,v in ipairs({{-1,535,"-"},{1,575,"+"}}) do
-            local direction=v[1]
-            rect(v[2],y+9,30,32,Color(55,69,89,255),5)
-            text(v[3],v[2]+10,y+14,18)
-            button(v[2],y+9,30,32,function()
-                widget:Set(math.max(minimum,math.min(maximum,widget:Get()+direction*step)))
-            end)
-        end
-    end
-    rect(0,0,640,490,Color(18,24,34,250),12)
-    rect(0,0,640,63,Color(28,38,54,255),12)
-    text("SUPPORT HELPER",22,14,22)
-    text("Kill Guard v"..RELEASE_VERSION.."",23,42,12,muted)
-    button(0,0,590,63,function()
-        local mx,my=panel_cursor(); panel.drag={x=mx-panel.x,y=my-panel.y}
-    end)
-    text("X",606,20,18,muted)
-    button(594,8,38,42,function() ui.window:Set(false); panel.drag=nil end)
-    for i,label in ipairs({"Защита","Настр.","Диагн.","Опыт","Дальн.","Реген","Отвод","Денай","Карта"}) do
-        local tab=i
-        local x=20+(i-1)*67
-        rect(x,75,63,34,panel.tab==i and Color(47,92,93,255) or Color(31,40,55,255),6)
-        text(label,x+3,84,10)
-        button(x,75,63,34,function() panel.tab=tab end)
-    end
-    if panel.tab==9 then
-        row(122,"План на карте","Одна задача после линии · с 10:00",ui.map_plan)
-        text(map_plan.task and map_plan.task.label or "План на карте",24,216,17,green)
-        text(map_plan.status,24,249,13,muted)
-    elseif panel.tab==1 then
-        row(122,"Защита киллов","Атаки и способности; общий расчёт входящего урона",ui.enabled)
-        row(183,"Разрешить добить, если кор не успевает","Проверять дальность и доступный прогноз",ui.core_window)
-        row(244,"Оставлять ластхиты кору","Разрешать добить крипа, которого кор не возьмёт",ui.lane)
-        text("Учёт союзных атак, снарядов и DoT включён автоматически.",24,325,12,muted)
-        text("Полная длительность Frostbite учитывается в защите.",24,350,12,muted)
-    elseif panel.tab==2 then
-        local selected=chosen_carry(Heroes.GetLocal())
-        local label=selected and NPC.GetUnitName(selected):gsub("npc_dota_hero_","") or "не найден"
-        rect(20,122,600,50,Color(31,40,55,255),7)
-        text("Кор: "..(ui.carry:Get()==0 and "Авто / " or "")..label,34,139,14)
-        text("Сменить >",520,139,13,green)
-        button(20,122,600,50,function() ui.carry:Set((ui.carry:Get()+1)%(#state.choices+1)) end)
-        row(181,"Защищать только рядом с кором","Ограничение расстояния до врага",ui.nearby)
-        stepper(244,"Дистанция кора до врага",ui.radius,200,2500,100,"")
-        stepper(303,"Запас защиты",ui.margin,0,20,1,"%")
-        row(366,"Подсказки TP и расходников","Помощь кору, Dust, сентри и Smoke в островке",ui.team_advice)
-    elseif panel.tab==3 then
-        row(122,"Записывать причины отмены","Лог блокировок с ограничением частоты",ui.notices)
-        text("DoT и Frostbite: прогноз меняется после лечения и диспела.",24,205,12,muted)
-        text(LIB_DAMAGE_PREDICTION and ("Прогноз: "..(state.prediction_quality or "не проверен")) or "Библиотека прогноза: недоступна",24,255,15,green)
-        -- Fixed-width chunks keep diagnostic lines inside the window.
-        local function lines(value,y)
-            local str=tostring(value or "")
-            for i=1,math.min(#str,168),84 do text(str:sub(i,i+83),24,y,12,muted); y=y+17 end
-        end
-        lines(state.message,285)
-        lines(state.last_reason,326)
-        lines(state.last_error or "Ошибок обработчиков не зафиксировано",372)
-        text(island.status,24,415,12,muted)
-    elseif panel.tab==4 then
-        row(122,"Контроль опыта","Показывает общих крипов рядом с тобой и кором",ui.xp)
-        stepper(185,"Радиус опыта",ui.xp_radius,1000,2000,50,"")
-        text(xp.message,24,265,14,green)
-        text("Опыт делится при смерти крипа; положение может измениться.",24,300,12,muted)
-        text("Отходить или оставаться рядом с кором решаешь ты.",24,322,12,muted)
-    elseif panel.tab==5 then
-        row(122,"Помощь с дальником","Подсказка с учётом прогнозируемого урона",ui.ranged_helper)
-        text(ranged.message,24,265,14,green)
-        text("Подсказка учитывает прогноз урона и дальность кора.",24,300,12,muted)
-        text("Ситуация и действия других игроков могут измениться.",24,325,12,muted)
-    elseif panel.tab==6 then
-        row(122,"Помощник по расходникам","Показывает ресурсы выбранного кора",ui.regen_helper)
-        stepper(185,"Напоминать о здоровье ниже",ui.regen_hp,20,90,5,"%")
-        stepper(244,"Напоминать о мане ниже",ui.regen_mana,10,90,5,"%")
-        text(regen.status,24,315,14,green)
-        text(regen.supplies,24,342,12,muted)
-        text(regen.detail,24,368,12,muted)
-        text(regen.storage or "",24,390,12,muted)
-    elseif panel.tab==7 then
-        row(122,"Линия и отводы","Выбор кемпа, его состояние и равновесие линии",ui.pull)
-        row(183,"Половинный отвод (тест)","Тайминг позже; зависит от нейтралов и рельефа",ui.pull_half)
-        row(244,"Звук, если враг пропал с линии","После 7 секунд вне обзора, один сигнал на героя",ui.missing_audio)
-        stepper(305,"Звуки до игровой минуты",ui.missing_until,1,20,1," мин")
-        text(missing_alert.status,24,365,12,green)
-        text(pull.status,24,389,12,green)
-        text(lane_alert.dive or lane_alert.stay or lane_alert.enemy_pull or lane_advice.status,24,411,11,muted)
-    else
-        row(122,"Попытка деная нейтралами","Низкий HP + прогноз смерти или сильный входящий урон",ui.neutral_deny)
-        stepper(185,"Максимум здоровья для попытки",ui.deny_hp,5,40,5,"%")
-        text(deny.status,24,265,13,green)
-        text("Любая твоя команда отменяет попытку на 8 секунд.",24,300,12,muted)
-        text("Нейтрал должен добить раньше врага. Успех не гарантирован.",24,325,12,muted)
-        text("Деревья не гарантируют скрытость от вражеского обзора.",24,350,12,muted)
-    end
-    rect(20,438,600,1,Color(53,65,81,255))
-    text(active() and "Защита активна" or "Защита выключена / удерживается обход",24,453,13,active() and green or muted)
-    text("Настройка клавиши окна — в меню Umbrella",24,472,11,muted)
-end
-local old_draw=script.OnDraw
 function script.OnDraw()
-    local ok,err=pcall(panel_draw)
-    if not ok then
-        if state.panel_error~=tostring(err) then Log.Write("[Support Helper] Window: "..tostring(err)) end
-        state.panel_error=tostring(err)
-        old_draw()
-    elseif not ui.window:Get() then old_draw() end
     if ui.xp:Get() then
         pcall(function()
             if not state.font then state.font=Render.LoadFont("Arial",Enum.FontCreate.FONTFLAG_ANTIALIAS,500) end
@@ -3739,35 +3528,8 @@ function script.OnDraw()
     end
 
 end
-function script.OnKeyEvent(data)
-    if type(data)~="table" or not Enum.EKeyEvent then return true end
-    local key,event=data.key,data.event
-    if key~=Enum.ButtonCode.KEY_MOUSE1 and key~=Enum.ButtonCode.KEY_MOUSE2 then return true end
-    if event==Enum.EKeyEvent.EKeyEvent_KEY_UP then
-        if key==Enum.ButtonCode.KEY_MOUSE1 and panel.pressed then
-            panel.pressed=false
-            if panel.drag then panel.drag=nil; save_position() end
-            return false
-        end
-        return not panel_hit()
-    end
-    if event~=Enum.EKeyEvent.EKeyEvent_KEY_DOWN or not panel_hit() then return true end
-    if key==Enum.ButtonCode.KEY_MOUSE1 then
-        panel.pressed=true
-        for i=#panel.buttons,1,-1 do
-            local b=panel.buttons[i]
-            if inside(b.x,b.y,b.w,b.h) then
-                local ok,err=pcall(b.action)
-                if not ok then Log.Write("[Support Helper] Click: "..tostring(err)) end
-                break
-            end
-        end
-    end
-    return false
-end
 local old_reload=script.OnPreReload
 function script.OnPreReload()
-    if panel.x then save_position() end
     island_cleanup()
     old_reload()
 end
