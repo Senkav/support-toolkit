@@ -1,5 +1,5 @@
--- Support Helper v47: support modules and support-only status island.
-local RELEASE_VERSION=47
+-- Support Helper v68: support modules and support-only status island.
+local RELEASE_VERSION=68
 -- SECTION: SUPPORT
 local function load_support()
 -- Umbrella Lua API v2.0 + GLOBALS_API.md.
@@ -134,7 +134,7 @@ local function chosen_carry(me)
         if alive(hero) then
             local player = Entity.RecursiveGetOwner(hero)
             if valid(player) and Entity.IsPlayer(player) then
-                local data = optional(Player.GetTeamPlayer, player)
+                local data = optional(Player and Player.GetTeamPlayer, player)
                 local value = data and data.networth
                 if type(value) == "number" and value > worth then
                     best, worth = hero, value
@@ -446,6 +446,18 @@ incoming_lethal = function(target, me, damage, impact, now, events, dp)
     return blocked
 end
 
+local function allied_sleep(target,me)
+    if not alive(target) or not optional(Entity.IsHero,target) or Entity.IsSameTeam(target,me) then return false end
+    for _,mod in pairs(optional(NPC.GetModifiers,target) or {}) do
+        local name=optional(Modifier and Modifier.GetName,mod)
+        if name=="modifier_bane_nightmare" or name=="modifier_elder_titan_echo_stomp" then
+            local caster=optional(Modifier.GetCaster,mod)
+            if valid(caster) and Entity.IsSameTeam(caster,me)
+                and not (name=="modifier_bane_nightmare" and same(caster,me)) then return true end
+        end
+    end
+    return false
+end
 local function core_can_finish(target, me, impact, now, events, dp)
     local carry = chosen_carry(me)
     if not alive(carry) or not NPC.IsVisible(carry) or optional(NPC.IsIllusion, carry) then return false end
@@ -454,20 +466,39 @@ local function core_can_finish(target, me, impact, now, events, dp)
     for _, hit in ipairs(events or {}) do
         if dp and same(hit.attacker, carry) and not hit.is_risk
             and (hit.type == dp.attack_types.proj or hit.type == dp.attack_types.ability_proj)
-            and hit.time_to_damage >= now and hit.time_to_damage <= math.max(now, impact) + 0.8 then
+            and hit.time_to_damage >= now then
             local hp = future_health(target, me, hit.time_to_damage, events, dp, now, carry)
             if hp > 0 and hp <= hit.damage then return true end
         end
     end
     if optional(NPC.IsChannellingAbility, carry) then return false end
     if events and events.complete==false then return nil end
-    if optional(NPC.HasState, carry, Enum.ModifierState.MODIFIER_STATE_STUNNED)
-        or optional(NPC.HasState, carry, Enum.ModifierState.MODIFIER_STATE_DISARMED) then return false end
+    if optional(NPC.HasState, carry, Enum.ModifierState.MODIFIER_STATE_STUNNED) then
+        for _,mod in pairs(optional(NPC.GetModifiers,carry) or {}) do
+            local name=optional(Modifier and Modifier.GetName,mod)
+            if type(name)=="string" and name:find("stun",1,true) then
+                local ends=optional(Modifier.GetDieTime,mod)
+                if type(ends)=="number" and ends>impact then return false,"disabled" end
+            end
+        end
+        return nil
+    end
+    if optional(NPC.HasState, carry, Enum.ModifierState.MODIFIER_STATE_DISARMED) then return false end
     local range = (optional(NPC.GetAttackRange, carry) or 150)
         + (optional(NPC.GetAttackRangeBonus, carry) or 0)
     local distance = Entity.GetAbsOrigin(carry):Distance2D(Entity.GetAbsOrigin(target))
     if distance > range + 80 then return false end
     local swing = dp and dp.unit_attack and dp.unit_attack[carry]
+    if lane_creep(target,me) and swing and optional(NPC.IsAttacking,carry)==true then
+        for _,hit in ipairs(events or {}) do
+            local source=hit.attacker
+            if source and hit.type==dp.attack_types.proj and not hit.is_risk
+                and (optional(NPC.GetUnitName,source) or ""):find("_tower",1,true) then
+                local facing=optional(NPC.FindFacingNPC,carry,nil,Enum.TeamType and Enum.TeamType.TEAM_ENEMY,20,range+80)
+                if alive(facing) and optional(Entity.IsHero,facing) and not Entity.IsSameTeam(facing,carry) then return false end
+            end
+        end
+    end
     if swing and swing.target and not same(swing.target, target) then return false end
     local point = optional(NPC.GetAttackAnimPoint, carry)
     local speed = optional(NPC.GetAttackSpeed, carry)
@@ -504,7 +535,8 @@ should_cancel = function(target, me, damage, impact, now, events, dp, creep)
         state.last_reason = "Lane creep for carry | " .. state.last_reason
         return true
     end
-    if ui.core_window:Get() and core_can_finish(target, me, impact, now, events, dp)==false then
+    local finish,reason=core_can_finish(target, me, impact, now, events, dp)
+    if finish==false and (ui.core_window:Get() or reason=="disabled") then
         state.last_reason = "Allowed: carry cannot finish | " .. state.last_reason
         return false
     end
@@ -694,6 +726,9 @@ register_update("guard",function()
         if target then stop(me, target, Ability.GetName(pending.ability), now); state.pending = nil; return end
     end
     local windup = state.attack_windup
+    if windup and now<windup.ends and ui.attacks:Get() and allied_sleep(windup.target,me) then
+        stop(me,windup.target,"Не буди цель",now); state.attack_windup=nil; return
+    end
     if ui.attacks:Get() and windup and not casting(me) and now < windup.ends
         and (protect(windup.target, me) or ui.lane:Get() and lane_creep(windup.target, me)) then
         local events, dp = prediction_events(windup.target, now)
@@ -760,6 +795,7 @@ function script.OnPrepareUnitOrders(order)
     end
     if not ui.attacks:Get() or order.order ~= Enum.UnitOrder.DOTA_UNIT_ORDER_ATTACK_TARGET
         or not local_order(order, me) then return true end
+    if allied_sleep(order.target,me) then status("Не буди цель",2); return false end
     if not protect(order.target, me) and not (ui.lane:Get() and lane_creep(order.target, me)) then
         state.attack_target, state.attack_windup = nil, nil
         return true
@@ -941,6 +977,7 @@ ui.xp = group:Switch("XP helper", false)
 ui.xp_radius = group:Slider("Experience radius", 1000, 2000, 1500)
 local xp = {message="Ожидание данных", next_check=-math.huge}
 local function xp_update()
+    xp.hint=nil
     if not ui.xp:Get() then xp.message="Выключен"; return end
     local now=GameRules.GetGameTime()
     if now < xp.next_check then return end
@@ -949,15 +986,32 @@ local function xp_update()
     if not alive(me) then xp.message="Герой недоступен"; return end
     update_roster(me,now)
     local carry=chosen_carry(me)
-    if not alive(carry) then xp.message="Выбери живого кора в настройках"; return end
     local units=optional(NPCs and NPCs.GetAll)
     if type(units)~="table" then xp.message="Список крипов недоступен"; return end
-    local mypos,corepos=Entity.GetAbsOrigin(me),Entity.GetAbsOrigin(carry)
+    local mypos=Entity.GetAbsOrigin(me)
+    local corepos=alive(carry) and Entity.GetAbsOrigin(carry)
+    local previous=xp.pos
+    xp.pos={x=mypos.x,y=mypos.y,at=now}
     local count=0
     for _,unit in pairs(units) do
         if lane_creep(unit,me) then
             local pos=Entity.GetAbsOrigin(unit)
-            if pos:Distance2D(mypos)<=ui.xp_radius:Get() and pos:Distance2D(corepos)<=ui.xp_radius:Get() then
+            local distance,radius=pos:Distance2D(mypos),ui.xp_radius:Get()
+            if previous and previous.x and previous.y and pos.x and pos.y and now-previous.at<0.8
+                and distance<=radius and distance>=radius-140 and distance>math.sqrt((pos.x-previous.x)^2+(pos.y-previous.y)^2)+8
+                and (optional(NPC.GetUnitName,unit) or ""):find("ranged",1,true) then
+                local heroes=optional(Heroes.GetAll)
+                local alone=type(heroes)=="table"
+                for _,h in pairs(heroes or {}) do
+                    if alive(h) and not same(h,me) and Entity.IsSameTeam(h,me) and not optional(NPC.IsIllusion,h)
+                        and pos:Distance2D(Entity.GetAbsOrigin(h))<=radius then alone=false;break end
+                end
+                local events,dp=prediction_events(unit,now)
+                if alone and events and dp and future_health(unit,me,now+1.2,events,dp,now)<=0 then
+                    xp.hint="Задержись на опыт";xp.message=xp.hint;return
+                end
+            end
+            if corepos and distance<=radius and pos:Distance2D(corepos)<=radius then
                 count=count+1
             end
         end
@@ -968,6 +1022,7 @@ register_update("xp",xp_update)
 local xp_end_previous=script.OnGameEnd
 function script.OnGameEnd()
     xp.next_check=-math.huge
+    xp.pos=nil;xp.hint=nil
     xp.message="Ожидание данных"
     xp_end_previous()
 end
@@ -1016,6 +1071,14 @@ local function ranged_update()
                 ranged.message="Недостаточно данных для расчёта"; return
             end
             local hp=future_health(unit,me,now+delay,events,prediction,now)
+            for _,hit in ipairs(events) do
+                if prediction.attack_types.proj and hit.type==prediction.attack_types.proj
+                    and not hit.is_risk and same(hit.attacker,carry)
+                    and hit.damage>=Entity.GetHealth(unit)+math.max(0,optional(NPC.GetHealthRegen,unit) or 0)*(hit.time_to_damage-now) then
+                    ranged.message="Кор сам добивает дальника"
+                    return
+                end
+            end
             local remaining=hp-damage
             if remaining>0 and core_can_finish(unit,me,now+delay,now,events,prediction) then
                 ranged.message="Дальник уже доступен кору — не подбивай"
@@ -1529,6 +1592,117 @@ local function wave_projection(sample,target,now)
     local x,y=sample.x+vx*t,sample.y+vy*t
     return t,math.sqrt((target.x-x)^2+(target.y-y)^2),x,y,vx,vy,speed
 end
+local function in_spawn_box(watch,p)
+    return p and p.x>=watch.box.min.x and p.x<=watch.box.max.x
+        and p.y>=watch.box.min.y and p.y<=watch.box.max.y
+end
+local function observe_pull_result(watch,now)
+    local trial=watch.trial
+    if not trial then return end
+    local total,caught=0,0
+    for unit,engaged in pairs(trial.wave) do
+        if not pull_visible(unit) then watch.trial=nil; return end
+        total=total+1
+        if engaged then caught=caught+1 end
+    end
+    if now>=trial.until_time or caught==total then
+        watch.trial=nil
+        if total>0 then
+            watch.result=("Ушло %d из %d"):format(caught,total)
+            watch.result_until=now+3
+        end
+    end
+end
+local function observe_ally_pull(watch,now)
+    local lead=watch.lead
+    watch.ally_pull=nil
+    if not lead then return end
+    if now>lead.expires or not pull_visible(lead.neutral) or not pull_visible(lead.ally) then watch.lead=nil; return end
+    local p=Entity.GetAbsOrigin(lead.neutral)
+    local ally=Entity.GetAbsOrigin(lead.ally)
+    if pull_distance(p,ally)>900 then watch.lead=nil; return end
+    for _,sample in pairs(pull.samples) do
+        if now-sample.at<0.5 and pull_distance(sample,p)<1200 and pull_distance(sample,ally)<pull_distance(sample,p)
+            and pull_distance(sample,p)+100<pull_distance(sample,lead.start) then
+            watch.ally_pull="Отвод уже делает союзник"; return
+        end
+    end
+end
+local function approach_time(me,u,support_radius)
+    local a,b=Entity.GetAbsOrigin(me),Entity.GetAbsOrigin(u)
+    local range,speed=support_radius or optional(NPC.GetAttackRange,me),optional(NPC.GetMoveSpeed,me)
+    if not range or not speed or speed<=0 then return end
+    if not support_radius then range=range+(optional(NPC.GetAttackRangeBonus,me) or 0) end
+    if pull_distance(a,b)<=range then return 0 end
+    local path=optional(GridNav and GridNav.BuildPath,a,b)
+    if type(path)~="table" or #path==0 then return end
+    local length=0
+    for i=1,#path+(support_radius and 0 or 1) do
+        local p=path[i] or b
+        local segment=pull_distance(a,p)
+        if pull_distance(p,b)<=range then
+            local lo,hi=0,1
+            for _=1,8 do
+                local t=(lo+hi)/2
+                if pull_distance({x=a.x+(p.x-a.x)*t,y=a.y+(p.y-a.y)*t},b)<=range then hi=t else lo=t end
+            end
+            return (length+segment*hi)/speed
+        end
+        length=length+segment;a=p
+    end
+end
+local function tower_wave(me,units)
+    local core=chosen_carry(me)
+    if core then state.lane_core=core elseif valid(state.lane_core) and not alive(state.lane_core) then core=state.lane_core end
+    local heroes=optional(Heroes.GetAll)
+    if not core or not heroes then return end
+    for _,tower in pairs(optional(Towers and Towers.GetAll) or {}) do
+        if alive(tower) and Entity.IsSameTeam(tower,me) and (optional(NPC.GetUnitName,tower) or ""):find("tower1_",1,true) then
+            local p=Entity.GetAbsOrigin(tower)
+            if pull_distance(p,Entity.GetAbsOrigin(me))<=2200 and (not alive(core) or pull_distance(p,Entity.GetAbsOrigin(core))>1600) then
+                local covered=false
+                for _,h in pairs(heroes) do
+                    if alive(h) and not same(h,me) and Entity.IsSameTeam(h,me) and not optional(NPC.IsIllusion,h)
+                        and pull_distance(p,Entity.GetAbsOrigin(h))<=1100 then covered=true;break end
+                end
+                local n=0
+                if not covered then
+                    for _,u in pairs(units) do
+                        if lane_creep(u,me) and pull_distance(p,Entity.GetAbsOrigin(u))<=700 then n=n+1 end
+                        if n>=2 then return "Забери пачку под Т1" end
+                    end
+                end
+            end
+        end
+    end
+end
+local function chain_advice(me,watch,units,last,now)
+    if not watch.chain_wave or now>=watch.chain_until or Entity.GetHealth(last)>Entity.GetMaxHealth(last)*0.35 then return end
+    local n=0
+    for u in pairs(watch.chain_wave) do
+        if pull_visible(u) and pull_distance(Entity.GetAbsOrigin(u),watch.position)<=900 then n=n+1 end
+    end
+    local camps=JungleCampsManager and JungleCampsManager.camps
+    if n<2 or type(camps)~="table" then return end
+    local small=false
+    for _,c in pairs(camps) do
+        if c.camp_type==0 and c.box and in_spawn_box(c,watch.position) then small=true;break end
+    end
+    if not small then return end
+    for _,u in pairs(units) do
+        if pull_visible(u) and optional(NPC.IsNeutral,u) and optional(NPC.IsCreep,u) then
+            local p=Entity.GetAbsOrigin(u)
+            if pull_distance(p,watch.position)<1600 then
+                for _,c in pairs(camps) do
+                    if c.camp_type==2 and c.box and in_spawn_box(c,p) then
+                        local eta=approach_time(me,u)
+                        if eta and eta<=math.min(4,watch.chain_until-now) then return "Цепляй второй кемп" end
+                    end
+                end
+            end
+        end
+    end
+end
 local function update_camp_watch()
     local watch=pull.watch
     if not watch then return end
@@ -1537,6 +1711,11 @@ local function update_camp_watch()
     if now>watch.expires then pull.watch=nil; return end
     if now<(watch.next_check or -math.huge) then return end
     watch.next_check=now+0.5
+    watch.self_block=nil
+    watch.tactical=nil
+    if watch.result_until and now>=watch.result_until then watch.result=nil end
+    observe_pull_result(watch,now)
+    observe_ally_pull(watch,now)
     watch.forecast=nil
     watch.enemy_ward=false
     local units=pull.cached_units
@@ -1546,6 +1725,7 @@ local function update_camp_watch()
         watch.status="Список юнитов недоступен"; return
     end
     local neutrals,blocker,ward=0,false,false
+    local nearest
     local hero_inside=false
     local me=Heroes.GetLocal()
     local can_identify_team=alive(me)
@@ -1557,6 +1737,8 @@ local function update_camp_watch()
             if in_box then
                 if optional(NPC.IsNeutral,unit)==true and optional(NPC.IsCreep,unit)==true then
                     neutrals=neutrals+1
+                    if can_identify_team and (not nearest or pull_distance(pos,Entity.GetAbsOrigin(me))<
+                        pull_distance(Entity.GetAbsOrigin(nearest),Entity.GetAbsOrigin(me))) then nearest=unit end
                 else
                     blocker=true
                     hero_inside=hero_inside or optional(NPC.IsHero,unit)==true
@@ -1571,6 +1753,20 @@ local function update_camp_watch()
     end
     local time=optional(GameRules.GetDOTATime)
     if time and time>=0 then
+        local active,countdown,near=pull_window(time)
+        if pull.selection and can_identify_team then
+            if not pull.task and near then watch.tactical=tower_wave(me,units) end
+            if not watch.tactical and neutrals==1 then watch.tactical=chain_advice(me,watch,units,nearest,now) end
+            if not watch.tactical and nearest and not pull.task and near then
+                local eta=approach_time(me,nearest)
+                local remaining=active and 18-time%30 or countdown+3
+                if eta and eta>remaining then watch.tactical="На этот отвод не успеваешь" end
+            end
+        end
+        local left=60-time%60
+        if pull.selection and can_identify_team and left<=3 and in_spawn_box(watch,Entity.GetAbsOrigin(me)) then
+            watch.self_block=("Выйди из бокса · %d с"):format(math.ceil(left))
+        end
         -- Only remember blockers observed across the minute boundary.
         if time>=60 and watch.last_time and time>=watch.last_time and time-watch.last_time<=1.5
             and math.floor(time/60)>math.floor(watch.last_time/60) then
@@ -1676,7 +1872,7 @@ local function pull_update()
     local enemies=optional(Heroes.GetAll)
     if type(enemies)~="table" then pull_abort("Нет данных о героях",me); return end
     for _,hero in pairs(enemies) do
-        if pull_visible(hero) and not Entity.IsSameTeam(hero,me) and not optional(NPC.IsIllusion,hero)
+        if task.phase~="drag" and pull_visible(hero) and not Entity.IsSameTeam(hero,me) and not optional(NPC.IsIllusion,hero)
             and pull_distance(Entity.GetAbsOrigin(hero),Entity.GetAbsOrigin(me))<900 then
             pull_abort("Отвод прерван: враг рядом",me); return
         end
@@ -1760,12 +1956,34 @@ local function pull_update()
             task.phase="move_pending"; task.drag_at=now; task.move_from=Entity.GetAbsOrigin(me)
             if pull_order(me,Enum.UnitOrder.DOTA_UNIT_ORDER_MOVE_TO_POSITION,nil,task.goal) then
                 pull.status="Веду нейтралов к пачке"
+                local watch=pull.watch
+                if watch then
+                    local wave,neutrals={},{}
+                    for _,s in pairs(pull.samples) do
+                        if now-s.at<0.5 and pull_distance(s,task.goal)<=1500 and pull_visible(s.unit) then wave[s.unit]=false end
+                    end
+                    neutrals[task.target]=true
+                    for _,u in pairs(units) do
+                        if pull_visible(u) and optional(NPC.IsNeutral,u) and optional(NPC.IsCreep,u)
+                            and in_spawn_box(watch,Entity.GetAbsOrigin(u)) then neutrals[u]=true end
+                    end
+                    watch.result=nil
+                    watch.trial={wave=wave,neutrals=neutrals,until_time=now+7}
+                end
             else pull_abort("Не удалось отдать команду движения",me) end
         elseif now-task.aggro_at>2 then pull_abort("Удар не подтверждён — отвод отменён",me) end
     elseif task.phase=="move_pending" then
         if pull_distance(Entity.GetAbsOrigin(me),task.move_from)>10 then task.phase="drag"
         elseif now-task.drag_at>1.5 then pull_abort("Движение не подтверждено",me) end
     elseif task.phase=="drag" then
+        local theft=task.intercept
+        if theft and now-theft.at<=3 and pull_visible(theft.enemy) then
+            local np,ep=Entity.GetAbsOrigin(task.target),Entity.GetAbsOrigin(theft.enemy)
+            if pull_distance(np,task.goal)>theft.distance+100 and pull_distance(ep,task.goal)>pull_distance(np,task.goal)
+                and pull_distance(ep,np)<700 then
+                pull_abort("Отвод сорван · нейтралы ушли за врагом",me);return
+            end
+        end
         for _,sample in pairs(pull.samples) do
             local unit=sample.unit
             if optional(NPC.IsAttacking,unit)==true and Enum.TeamType then
@@ -1799,6 +2017,30 @@ end
 local pull_previous_damage=script.OnEntityHurt
 function script.OnEntityHurt(data)
     if pull_previous_damage then pull_previous_damage(data) end
+    local watch=pull.watch
+    if watch and ui.pull:Get() and data and type(data.damage)=="number" and data.damage>0 then
+        local a,b=data.source,data.target
+        local trial=watch.trial
+        if trial and pull_visible(a) and pull_visible(b) then
+            if (trial.wave[a]~=nil and trial.neutrals[b]) or (trial.wave[b]~=nil and trial.neutrals[a]) then
+                trial.wave[trial.neutrals[b] and a or b]=true
+                watch.chain_wave=trial.wave;watch.chain_until=GameRules.GetGameTime()+8
+            end
+        end
+        local me=Heroes.GetLocal()
+        if pull.selection and not pull.task and alive(me) and pull_visible(a) and pull_visible(b)
+            and optional(Entity.IsHero,a)==true and not same(a,me) and Entity.IsSameTeam(a,me)
+            and optional(NPC.IsIllusion,a)==false and optional(NPC.IsNeutral,b) and optional(NPC.IsCreep,b)
+            and in_spawn_box(watch,Entity.GetAbsOrigin(b)) then
+            local p=Entity.GetAbsOrigin(b)
+            watch.lead={neutral=b,ally=a,start={x=p.x,y=p.y},expires=GameRules.GetGameTime()+6}
+        end
+        local task=pull.task
+        if task and task.phase=="drag" and same(a,task.target) and pull_visible(b) and alive(me)
+            and optional(Entity.IsHero,b)==true and not Entity.IsSameTeam(b,me) then
+            task.intercept={enemy=b,distance=pull_distance(Entity.GetAbsOrigin(a),task.goal),at=GameRules.GetGameTime()}
+        end
+    end
     if pull.task and pull.task.phase=="aggro" and data and same(data.source,Heroes.GetLocal())
         and same(data.target,pull.task.target) and type(data.damage)=="number" and data.damage>0 then pull.task.confirmed=true end
 end
@@ -1811,6 +2053,7 @@ end
 local pull_previous_end=script.OnGameEnd
 function script.OnGameEnd()
     camp_cache.entries={}; camp_cache.next_refresh=-math.huge
+    state.lane_core=nil
     pull.task=nil; pull.watch=nil; pull.selection=nil; pull.selection_box=nil; pull.samples={}; pull.cached_units=nil; pull.next_scan=-math.huge; pull.status="Назначь клавишу отвода"
     pull_previous_end()
 end
@@ -2247,6 +2490,852 @@ local function team_advice(me,now)
     end
     return team_hint.tp,team_hint.stock
 end
+-- Post-lane map advice. Store only visible enemy positions and recent allied actions.
+local map_plan={status="Ожидание",seen={},previous={},actions={},hits={},tower_health={},sieges={},building_hits={}}
+ui.map_plan=group:Switch("Post-lane map plan",false)
+do
+    local lanes={top="топ",mid="мид",bot="бот"}
+    local fight_effects={
+        modifier_sven_gods_strength={"God’s Strength","Оставь Свену первый удар, прикрой подход сбоку","Разойдитесь с кором, чтобы Свен не бил обоих",89},
+        modifier_ursa_enrage={"Enrage","Подготовь контроль к концу ярости Урсы","Растяни драку, пока Урса под Enrage",89},
+        modifier_troll_warlord_battle_trance={"Battle Trance","Подготовь сейв к концу транса","Уводи союзников от цели Тролля",89},
+        modifier_juggernaut_blade_fury={"Blade Fury","Подстрахуй выход Джаггернаута из вращения","Отойди от вращения, сохрани дистанцию",89},
+        modifier_life_stealer_rage={"Rage","Прикрой отход Найкса после Rage","Придержи контроль без пробития Rage",89},
+        modifier_abaddon_borrowed_time={"Borrowed Time","Пока Абаддон впереди, прикрой второго союзника","Переключите урон с Абаддона на другую цель",94},
+        modifier_dazzle_shallow_grave={"Shallow Grave","Готовь лечение или путь отхода для цели Grave","Придержи добивающий удар до конца Grave",94},
+        modifier_oracle_false_promise_timer={"False Promise","Помоги лечением цели False Promise","Проверь, кого ещё можно выключить рядом с целью Oracle",94},
+        modifier_omninight_guardian_angel={"Guardian Angel","Прикрой защищённого союзника от магического урона","Перенеси физический урон с защищённой цели",89},
+        modifier_winter_wyvern_cold_embrace={"Cold Embrace","Прикрой неподвижного союзника от заклинаний","Сохрани физический урон до конца Cold Embrace",94},
+        modifier_ursa_overpower={"Overpower","Удержи цель рядом с Урсой для серии атак","Разорви дистанцию, пока у Урсы заряды Overpower",89},
+        modifier_terrorblade_metamorphosis={"Metamorphosis","Держись за Террорблейдом, прикрой его фланг","Не стой перед Террорблейдом в открытой линии",89},
+        modifier_dragon_knight_dragon_form={"Elder Dragon Form","Поддержи давление за спиной дракона","Прикрой отход от дальних атак дракона",89},
+        modifier_lycan_shapeshift={"Shapeshift","Следи за тылом, пока Ликан обходит противника","Вернись поближе к союзнику с контролем",89},
+        modifier_alchemist_chemical_rage={"Chemical Rage","Дай Алхимику вести затяжную драку","Избегай долгого размена с Алхимиком",89},
+        modifier_death_prophet_exorcism={"Exorcism","Прикрой Death Prophet, пока духи наносят урон","Уведи драку подальше от духов",89},
+        modifier_razor_eye_of_the_storm={"Eye of the Storm","Держи противников рядом с союзным Рейзором","Разорви дистанцию с Рейзором",89},
+        modifier_leshrac_pulse_nova={"Pulse Nova","Прикрой Лешрака, пока он держится рядом с врагом","Выйди из зоны Pulse Nova",89},
+        modifier_dark_seer_ion_shell={"Ion Shell","Помоги носителю щита удержать ближнюю дистанцию","Держись подальше от носителя Ion Shell",89},
+        modifier_ember_spirit_flame_guard={"Flame Guard","Поддержи Эмбера из второй линии","Разойдись с союзником от горящего Эмбера",89},
+        modifier_windrunner_windrun={"Windrun","Прикрой Виндраннер от заклинаний","Придержи обычные атаки без точности",89},
+        modifier_pugna_decrepify={"Decrepify","Прикрой эфирного союзника от магии","Перейди на заклинания против эфирной цели",89},
+        modifier_lich_frost_shield={"Frost Shield","Играй за союзником со щитом Лича","Отойди от пульсаций Frost Shield",89},
+        modifier_legion_commander_press_the_attack={"Press the Attack","Поддержи союзника после снятия контроля","Дай новый контроль после очищения",89},
+        modifier_bloodseeker_bloodrage={"Bloodrage","Прикрой усиленного союзника, пока он атакует","Не дай усиленному герою бить твоего кора",89},
+        modifier_bane_fiends_grip={"Fiend’s Grip","Найди Бейна и прерви удержание союзника","Прикрой союзного Бейна от сбивания канала",94},
+        modifier_bane_nightmare={"Nightmare","Прикрой спящего союзника с безопасной позиции","Оставь спящую цель для продолжения контроля",92},
+        modifier_riki_smoke_screen={"Smoke Screen","Помоги союзнику выйти из дыма Рики","Держи противника в союзном дыме",92},
+        modifier_disruptor_thunder_strike={"Thunder Strike","Отойди от союзника с Thunder Strike","Следи за перемещением цели Thunder Strike",92},
+        modifier_disruptor_static_storm={"Static Storm","Прикрой выход союзника из Static Storm","Удержи противника внутри Static Storm",92},
+        modifier_tidehunter_ravage={"Ravage","Прикрой оглушённого союзника после Ravage","Подготовь продолжение контроля после Ravage",92},
+        modifier_magnataur_reverse_polarity_stun={"Reverse Polarity","Отойди от стянутых союзников и прикрой их","Добавь урон по стянутым врагам",92},
+        modifier_slardar_amplify_damage={"Corrosive Haze","Прикрой отмеченного кора от физических атак","Помоги сфокусировать отмеченного врага",92},
+        modifier_bounty_hunter_track={"Track","Не веди помеченного союзника к скрытой группе","Держи контакт с видимой целью Track",94},
+        modifier_bloodseeker_rupture={"Rupture","Прикрой союзника на месте под Rupture","Отрежь помощь неподвижной цели Rupture",94},
+        modifier_doom_bringer_doom={"Doom","Прикрой отход союзника под Doom","Перекрой путь помощи цели под Doom",92},
+        modifier_silencer_global_silence={"Global Silence","Прикрой союзника предметами во время сайленса","Используй окно тишины для входа союзного кора",92},
+        modifier_silencer_last_word={"Last Word","Прикрой союзника на время Last Word","Подготовь продолжение после Last Word",92},
+        modifier_skywrath_mage_ancient_seal={"Ancient Seal","Прикрой союзника от магического прокаста","Дай магический урон в цель под печатью",92},
+        modifier_crystal_maiden_frostbite={"Frostbite","Останься рядом с обездвиженным союзником","Держи дистанцию и бей цель под Frostbite",92},
+        modifier_treant_overgrowth={"Overgrowth","Прикрой союзнику выход из корней","Помоги кору добраться до цели в корнях",92},
+        modifier_naga_siren_ensnare={"Ensnare","Защити союзника, пока он в сетке","Сохрани следующий контроль до конца сетки",92},
+        modifier_rod_of_atos_debuff={"Rod of Atos","Прикрой союзника, зафиксированного Atos","Подведи кора к цели под Atos",92},
+        modifier_orchid_malevolence_debuff={"Orchid","Подготовь сейв на союзника под Orchid","Продолжи фокус, пока цель под Orchid",92},
+        modifier_bloodthorn_debuff={"Bloodthorn","Сбей темп атак по цели под Bloodthorn","Помоги кору атаковать цель под Bloodthorn",92},
+        modifier_heavens_halberd_debuff={"Heaven’s Halberd","Прикрой разоружённого кора","Держи позицию, пока враг разоружён",92},
+        modifier_item_nullifier_mute={"Nullifier","Помоги союзнику позицией и контролем преследователя","Поддержи фокус цели под Nullifier",92},
+        modifier_item_spirit_vessel_damage={"Spirit Vessel","Прикрой отход союзника под Vessel","Продолжи давление, пока лечение врага ослаблено",92},
+        modifier_ice_blast={"Ice Blast","Уведи просевшего союзника из-под урона","Сфокусируй просевшего врага под Ice Blast",94},
+        modifier_shadow_demon_disruption={"Disruption","Прикрой точку возвращения союзника","Подготовь контроль к выходу врага из Disruption",94},
+    }
+    local function clear(message)
+        map_plan.task=nil;map_plan.status=message;map_plan.last_time=nil;map_plan.sieges={};map_plan.building_hits={};map_plan.pit_exit=nil;map_plan.highground=nil
+        map_plan.seen={};map_plan.previous={};map_plan.actions={};map_plan.hits={};map_plan.tower_health={};map_plan.staging=nil;map_plan.movement=nil;map_plan.retreat=nil;map_plan.dead_enemies=nil;map_plan.advantage=nil;map_plan.return_until=nil;map_plan.next_tick=nil
+    end
+    local function finite(value)
+        return type(value)=="number" and value>-math.huge and value<math.huge
+    end
+    local function real_hero(h)
+        return optional(Entity.IsHero,h)==true and optional(NPC.IsIllusion,h)==false and not optional(NPC.IsMeepoClone,h)
+    end
+    local function ready_ultimate(hero)
+        for i=0,23 do
+            local a=optional(NPC.GetAbilityByIndex,hero,i)
+            if a and optional(Ability.IsUltimate,a) and optional(Ability.IsPassive,a)==false
+                and optional(Ability.IsReady,a) and optional(Ability.IsCastable,a,optional(NPC.GetMana,hero)) then return true end
+        end
+        return false
+    end
+    local function read_inventory(hero)
+        local slots={}
+        for _,slot in ipairs({0,1,2,3,4,5,15}) do
+            local item=optional(NPC.GetItemByIndex,hero,slot)
+            if item then
+                local name=optional(Ability.GetName,item)
+                if name then slots[#slots+1]={slot=slot,item=item,name=name} end
+            end
+        end
+        return slots
+    end
+    local function has_observer(slots)
+        for _,entry in ipairs(slots) do
+            local item,name=entry.item,entry.name
+            if entry.slot<=5 and (name=="item_ward_observer" or name=="item_ward_dispenser") then
+                local charges=optional(Item and Item.GetCurrentCharges,item)
+                if name=="item_ward_dispenser" then
+                    local mode=optional(Ability.GetToggleState,item)
+                    if mode==false then charges=optional(Item and Item.GetSecondaryCharges,item)
+                    elseif mode~=true then charges=nil end
+                end
+                if type(charges)=="number" and charges>0 and optional(Ability.IsReady,item) then return true end
+            end
+        end
+        return false
+    end
+    local function ground_height(pos)
+        local z=optional(World and World.GetGroundZ,pos.x,pos.y)
+        if type(z)=="number" and z>-math.huge and z<math.huge then return z end
+    end
+    local previous_damage=script.OnEntityHurt
+    function script.OnEntityHurt(data)
+        if previous_damage then previous_damage(data) end
+        if not ui.map_plan:Get() or type(data)~="table" or not finite(data.damage) or data.damage<=0 then return end
+        local now=optional(GameRules.GetGameTime)
+        local clock=optional(GameRules.GetDOTATime) or now
+        if not finite(now) or not finite(clock) or clock<600 or optional(GameRules.IsPaused) then return end
+        local a,b=data.source,data.target
+        local me=Heroes.GetLocal()
+        if not alive(me) or not pull_visible(a) or not valid(b) then return end
+        if Entity.IsSameTeam(b,me) and not Entity.IsSameTeam(a,me) and alive(b) then
+            local name=optional(NPC.GetUnitName,b) or ""
+            local lane=name:match("_rax_(%a+)$")
+            if name:find("_fort$") or name:find("_tower[34]") or lanes[lane] then
+                map_plan.building_hits[b]={at=now,lane=lanes[lane],name=name}
+            end
+        end
+        if not real_hero(a) then return end
+        if not Entity.IsSameTeam(a,me) then
+            if Entity.IsSameTeam(b,me) and real_hero(b) and alive(b) then
+                map_plan.hits[b]={enemy=a,at=now}
+            end
+            return
+        end
+        if Entity.IsSameTeam(b,me) then return end
+        local name=optional(NPC.GetUnitName,b)
+        local kind=name=="npc_dota_roshan" and "roshan" or optional(NPC.IsNeutral,b) and "farm"
+            or optional(NPC.IsLaneCreep,b) and "farm" or name and name:find("_tower",1,true) and "push"
+        if kind then
+            local distance
+            if kind~="farm" and pull_visible(b) then
+                distance=pull_distance(Entity.GetAbsOrigin(a),Entity.GetAbsOrigin(b))
+            end
+            if kind=="push" and not Entity.IsSameTeam(b,me) then
+                local tier,lane=name:match("tower([12])_([%a]+)$")
+                if lanes[lane] then
+                    map_plan.sieges[lane]={tower=b,next_tier=tonumber(tier)+1,hit_at=now}
+                end
+            end
+            if kind=="roshan" then map_plan.pit_exit=nil end
+            map_plan.actions[a]={kind=kind,target=b,at=now,distance=distance}
+        end
+    end
+    -- Two consecutive HP drops distinguish sustained pressure from a single burst.
+    local function collapsing(tower,now)
+        local hp=optional(Entity.GetHealth,tower)
+        local last=map_plan.tower_health[tower]
+        if type(hp)~="number" or hp<=0 then map_plan.tower_health[tower]=nil;return false end
+        local rate
+        if last and now>last.at and now-last.at<=2 and hp<last.hp then
+            rate=(last.hp-hp)/(now-last.at)
+        end
+        map_plan.tower_health[tower]={hp=hp,at=now,rate=rate}
+        return rate and last.rate and hp/math.min(rate,last.rate)<3
+    end
+    local function update()
+        if not ui.map_plan:Get() then
+            if map_plan.status~="Выключен" then clear("Выключен") end
+            return
+        end
+        local now=optional(GameRules.GetGameTime)
+        if not finite(now) then clear("Ожидание игрового времени");return end
+        if map_plan.last_time and now<map_plan.last_time then clear("Ожидание") end
+        map_plan.last_time=now
+        if optional(GameRules.IsPaused) or now<(map_plan.next_tick or -math.huge) then return end
+        map_plan.next_tick=now+0.75
+        local clock=optional(GameRules.GetDOTATime) or now
+        local me=Heroes.GetLocal()
+        if not finite(clock) then clear("Ожидание игрового времени");return end
+        if clock<600 or not alive(me) then
+            local status=clock<600 and "Начнёт давать советы с 10:00" or "До возрождения"
+            if map_plan.status~=status then clear(status) end
+            map_plan.next_tick=now+0.75;map_plan.last_time=now
+            return
+        end
+        local heroes=optional(Heroes.GetAll)
+        local units=optional(NPCs and NPCs.GetAll)
+        local towers=optional(Towers and Towers.GetAll)
+        if type(heroes)~="table" or type(units)~="table" or type(towers)~="table" then
+            clear("Ожидание данных карты");return
+        end
+        update_roster(me,now)
+        local carry=chosen_carry(me)
+        local origin=Entity.GetAbsOrigin(me)
+        local allies,enemies,waves,positions={},{},{},{}
+        local combatants={}
+        -- Cache only for this snapshot so moving an item or using it is seen next tick.
+        local inventories,ultimates={},{}
+        local function inventory(hero)
+            if not inventories[hero] then inventories[hero]=read_inventory(hero) end
+            return inventories[hero]
+        end
+        local function usable_item(hero,name)
+            for _,entry in ipairs(inventory(hero)) do
+                if entry.name==name and optional(Ability.IsReady,entry.item)
+                    and optional(Ability.IsCastable,entry.item,optional(NPC.GetMana,hero)) then return true end
+            end
+            return false
+        end
+        local function ultimate_ready(hero)
+            if ultimates[hero]==nil then ultimates[hero]=ready_ultimate(hero) end
+            return ultimates[hero]
+        end
+        local candidates={}
+        local role=optional(NPC.GetUnitName,me)
+        local function offer(key,score,label,reason,at_goal)
+            candidates[#candidates+1]={key=key,score=score,label=label,reason=reason,at_goal=at_goal}
+        end
+        local function reached(key,position,radius)
+            local previous=map_plan.task
+            local margin=previous and previous.key==key and previous.at_goal and 200 or 0
+            return pull_distance(origin,position)<=radius+margin
+        end
+        local function near(list,p,r)
+            local n=0
+            for _,q in ipairs(list) do if pull_distance(q,p)<=r then n=n+1 end end
+            return n
+        end
+        local observers,enemy_observers={},{}
+        local fort,enemy_fort,roshan,fort_unit
+        local dead_allies,dead_enemies=0,0
+        for _,u in pairs(units) do
+            if pull_visible(u) then
+                if optional(NPC.IsLaneCreep,u) then
+                    waves[#waves+1]={p=Entity.GetAbsOrigin(u),ally=Entity.IsSameTeam(u,me)}
+                else
+                    local name=optional(NPC.GetUnitName,u) or ""
+                    if name=="npc_dota_observer_wards" then
+                        local wards=Entity.IsSameTeam(u,me) and observers or enemy_observers
+                        wards[#wards+1]=Entity.GetAbsOrigin(u)
+                    elseif name=="npc_dota_roshan" then roshan=Entity.GetAbsOrigin(u)
+                    elseif name:find("_fort$") then
+                        if Entity.IsSameTeam(u,me) then fort=Entity.GetAbsOrigin(u);fort_unit=u else enemy_fort=Entity.GetAbsOrigin(u) end
+                    end
+                end
+            end
+        end
+        for _,h in pairs(heroes) do
+            local real=real_hero(h)
+            if real and optional(Entity.IsAlive,h)==false and optional(Entity.IsHero,h) then
+                if Entity.IsSameTeam(h,me) then dead_allies=dead_allies+1 else dead_enemies=dead_enemies+1 end
+            elseif real and pull_visible(h) then
+                local p=Entity.GetAbsOrigin(h)
+                if not same(h,me) and pull_distance(origin,p)<=1400 then
+                    combatants[#combatants+1]={hero=h,pos=p,friendly=Entity.IsSameTeam(h,me)}
+                end
+                if Entity.IsSameTeam(h,me) then
+                    if not same(h,me) then allies[#allies+1]=h;positions[h]={x=p.x,y=p.y} end
+                else
+                    enemies[#enemies+1]=p;map_plan.seen[h]={p={x=p.x,y=p.y},at=now}
+                end
+            end
+        end
+        for h,s in pairs(map_plan.seen) do if now-s.at>12 or not alive(h) then map_plan.seen[h]=nil end end
+        local attackers={}
+        for h,a in pairs(map_plan.actions) do
+            if now-a.at>5 or not alive(h) then
+                map_plan.actions[h]=nil
+            elseif a.kind~="farm" then
+                local pos=positions[h]
+                if not pos or not pull_visible(a.target) or not a.distance then
+                    map_plan.actions[h]=nil
+                else
+                    local distance=pull_distance(pos,Entity.GetAbsOrigin(a.target))
+                    if distance>a.distance+200 or distance>1700 then
+                        if a.kind=="roshan" and distance>a.distance+200 and near(enemies,Entity.GetAbsOrigin(a.target),1300)>0 then
+                            map_plan.pit_exit={hero=h,target=a.target,until_time=now+3}
+                        end
+                        map_plan.actions[h]=nil
+                    else
+                        attackers[a.target]=(attackers[a.target] or 0)+1
+                    end
+                end
+            end
+        end
+        -- Confirmed attacks outrank proposed objectives. Within that band prefer
+        -- the larger committed group, then the objective nearer the support.
+        local function objective_score(target,pos)
+            return 87+math.min(4,attackers[target] or 0)*0.5-math.min(12000,pull_distance(origin,pos))/30000
+        end
+        local function nearby_allies(p,r,except)
+            local n=0
+            for _,h in ipairs(allies) do if h~=except and pull_distance(positions[h],p)<=r then n=n+1 end end
+            return n
+        end
+        for h,hit in pairs(map_plan.hits) do
+            if now-hit.at>3 or not alive(h) or not alive(hit.enemy) then map_plan.hits[h]=nil end
+        end
+        -- Inspect only nearby visible participants. Hidden heroes and expired modifiers
+        -- never supply a fight instruction. Building emergencies keep higher priority.
+        if #enemies>0 and NPC.GetModifiers and Modifier and Modifier.GetName then
+            for _,unit in ipairs(combatants) do
+                local distance=pull_distance(origin,unit.pos)
+                local engaged=unit.friendly and near(enemies,unit.pos,1300)>0
+                    or not unit.friendly and (distance<=900 or nearby_allies(unit.pos,1100)>0)
+                if engaged then
+                    local mods=optional(NPC.GetModifiers,unit.hero)
+                    for _,mod in pairs(type(mods)=="table" and mods or {}) do
+                        local id=optional(Modifier.GetName,mod)
+                        local rule=fight_effects[id]
+                        if rule then
+                            local who=(optional(NPC.GetUnitName,unit.hero) or "герой"):gsub("^npc_dota_hero_",""):gsub("_"," ")
+                            local side=unit.friendly and "союзник" or "враг"
+                            local index=optional(Entity.GetIndex,unit.hero) or unit.hero
+                            offer("effect_"..id..tostring(index),rule[4]-distance/10000,
+                                rule[unit.friendly and 2 or 3],who.." · "..side.." · "..rule[1])
+                        end
+                    end
+                end
+            end
+        end
+        local tp_ready,tp_active
+        local function teleporting()
+            if tp_active==nil then
+                tp_active=optional(NPC.HasModifier,me,"modifier_teleporting")==true
+                if not tp_active then
+                    local scroll=optional(NPC.GetItemByIndex,me,15)
+                    tp_active=scroll and optional(Ability.GetName,scroll)=="item_tpscroll"
+                        and optional(Ability.IsChannelling,scroll)==true or false
+                end
+            end
+            return tp_active
+        end
+        local function defense(key,priority,title,reason,p,falling)
+            if teleporting() then
+                offer(key,priority,"Идёт TP · "..title,reason);return
+            end
+            if pull_distance(origin,p)>3000 then
+                if tp_ready==nil then tp_ready=usable_item(me,"item_tpscroll") end
+                title=tp_ready and ("TP · "..title) or "Возвращайся к базе"
+                if tp_ready and falling then
+                    title="TP на базу · прикрой отход"
+                    reason="Башня быстро теряет последние HP"
+                elseif not tp_ready then reason=reason.." · TP недоступен" end
+            end
+            offer(key,priority,title,reason)
+        end
+        local advantage=dead_enemies-dead_allies
+        if map_plan.advantage and map_plan.advantage>=2 and dead_enemies<map_plan.dead_enemies and advantage<2 then
+            map_plan.return_until=now+5
+        end
+        map_plan.dead_enemies=dead_enemies;map_plan.advantage=advantage
+        local group=nearby_allies(origin,1200)
+        local hp,maxhp=optional(Entity.GetHealth,me),optional(Entity.GetMaxHealth,me)
+        if hp and maxhp and maxhp>0 and hp/maxhp<0.25 and near(enemies,origin,1200)>0 then
+            offer("disengage",109,"Отойди за союзников","Меньше четверти здоровья, рядом враг")
+        end
+        local smoked=optional(NPC.HasModifier,me,"modifier_smoke_of_deceit")
+        local wounded=hp and maxhp and maxhp>0 and hp/maxhp<0.4
+        local function recent_enemy(p,radius)
+            for _,seen in pairs(map_plan.seen) do
+                if now-seen.at<=5 and pull_distance(seen.p,p)<=radius then return true end
+            end
+            return false
+        end
+        local function low_mana(h)
+            local value,maximum=optional(NPC.GetMana,h),optional(NPC.GetMaxMana,h)
+            return value and maximum and maximum>0 and value<maximum*0.18
+        end
+        local depleted=low_mana(me)
+        local quiet=not recent_enemy(origin,1500) and not map_plan.hits[me]
+        -- Only revealed observers are candidates. Never infer an enemy ward from fog.
+        if quiet and not smoked and not wounded and advantage>=0 and group>0 then
+            for _,pos in ipairs(enemy_observers) do
+                local distance=pull_distance(origin,pos)
+                if distance<=1050 and nearby_allies(pos,1000)>0 and not recent_enemy(pos,1500) then
+                    local under_tower=false
+                    for _,tower in pairs(towers) do
+                        if alive(tower) and not Entity.IsSameTeam(tower,me)
+                            and pull_distance(Entity.GetAbsOrigin(tower),pos)<=950 then under_tower=true;break end
+                    end
+                    if not under_tower then
+                        offer("deward",61-distance/10000,"Сними видимый обс","Союзник рядом с вражеским вардом")
+                    end
+                end
+            end
+        end
+        if quiet and not smoked then
+            if wounded then
+                if optional(NPC.HasModifier,me,"modifier_flask_healing") then
+                    offer("heal_active",59,"Дай лечению закончиться","На тебе действует Salve")
+                elseif usable_item(me,"item_flask") then
+                    offer("heal_self",59,"Восстанови здоровье","У тебя мало HP и готова Salve")
+                end
+            end
+            if depleted then
+                if optional(NPC.HasModifier,me,"modifier_clarity_potion") then
+                    offer("mana_active",54,"Дождись восстановления маны","На тебе действует Clarity")
+                elseif usable_item(me,"item_clarity") then
+                    offer("clarity_self",54,"Используй Clarity перед выходом","Маны осталось меньше 18%")
+                end
+                if group>0 and usable_item(me,"item_arcane_boots") then
+                    for _,h in ipairs(allies) do
+                        if pull_distance(origin,positions[h])<=650 and low_mana(h) then
+                            offer("arcane_pair",60,"Дай ману себе и союзнику","Вы рядом и у обоих мало маны")
+                            break
+                        end
+                    end
+                end
+            end
+        end
+        if advantage<=-2 then
+            local anchor,best_distance
+            for _,h in ipairs(allies) do
+                local pos=positions[h]
+                local d=pull_distance(origin,pos)
+                if not map_plan.hits[h] and not recent_enemy(pos,1500) and (not best_distance or d<best_distance) then
+                    anchor,best_distance=h,d
+                end
+            end
+            local title="Пережди под своей башней"
+            if anchor then
+                local who=(optional(NPC.GetUnitName,anchor) or "союзник"):gsub("^npc_dota_hero_",""):gsub("_"," ")
+                title=(best_distance<=950 and "Держись рядом · " or "Перегруппируйся · ")..who
+            end
+            offer("regroup",83,title,"У вашей команды минимум на двоих меньше в живых")
+        elseif smoked then
+            local contact=near(enemies,origin,1400)
+            if contact>0 and group==0 then
+                offer("smoke_solo_contact",89,"Отойди к своим","Ты один под смоком, виден враг")
+            elseif contact>group+1 then
+                offer("smoke_outnumbered",89,"Отведи группу от драки","Рядом видно больше врагов, чем вас")
+            elseif contact>0 then
+                offer("smoke_contact",85,"Дай союзнику начать","Перед группой виден враг")
+            elseif group==0 then
+                offer("smoke_alone",82,"Сгруппируйся перед выходом","На тебе Smoke, союзники далеко")
+            elseif nearby_allies(origin,650)==0 then
+                offer("smoke_gap",83,"Сократи разрыв с группой","На тебе Smoke, союзники дальше 650")
+            else
+                offer("smoked",84,"Держись со смоком","На тебе Smoke, рядом союзники")
+            end
+        elseif group>=2 and not wounded and not depleted and not map_plan.hits[me] and not recent_enemy(origin,1600) and usable_item(me,"item_smoke_of_deceit") then
+            local ready,already_smoked=0,false
+            for _,h in ipairs(allies) do
+                if pull_distance(origin,positions[h])<=1200 then
+                    local health,maximum=optional(Entity.GetHealth,h),optional(Entity.GetMaxHealth,h)
+                    if not (health and maximum and maximum>0 and health/maximum<0.4)
+                        and not low_mana(h) and not map_plan.hits[h] then ready=ready+1 end
+                    if optional(NPC.HasModifier,h,"modifier_smoke_of_deceit") then already_smoked=true end
+                end
+            end
+            if already_smoked then
+                offer("smoke_follow",51,"Поддержи выход союзников","Рядом союзник уже под Smoke")
+            elseif ready>=2 then
+                offer("smoke",48,"Предложи выход в смоке","Рядом двое союзников, у тебя готов Smoke")
+            end
+        end
+        if roshan and advantage>=2 and nearby_allies(roshan,1600)>=2 and not recent_enemy(roshan,1600) and not wounded then
+            offer("rosh_window",82,"Предложи Рошана","Есть перевес и двое союзников у видимого Рошана")
+        end
+        local core_pos=carry and positions[carry]
+        local core_hit=core_pos and map_plan.hits[carry]
+        local remote_help=false
+        if core_hit then
+            local distance=pull_distance(origin,core_pos)
+            if distance<=650 then
+                offer("save_core",96,"Прикрой керри в драке","Ты рядом, керри только что получил урон")
+            elseif distance<=3000 then
+                local eta=approach_time(me,carry,650)
+                if eta and eta<=5 then
+                    offer("save_core",96,"Подойди прикрыть керри",("До позиции рядом около %d с пешком"):format(math.max(1,math.floor(eta+0.5))))
+                elseif distance>1800 then remote_help=true end
+            else
+                remote_help=true
+            end
+        end
+        local can_tp=remote_help and not teleporting() and not wounded and not map_plan.hits[me] and not recent_enemy(origin,1100) and usable_item(me,"item_tpscroll")
+        for h,hit in pairs(map_plan.hits) do
+            if h~=carry and positions[h] and pull_distance(origin,positions[h])<=1800 and nearby_allies(positions[h],1000,h)>=1 then
+                offer("fight",90,"Поддержи союзников в драке","Рядом союзник получил урон, с ним есть подкрепление")
+            end
+        end
+        if enemy_fort and advantage>=2 and nearby_allies(enemy_fort,1000)>=2 and near(enemies,enemy_fort,1200)<=nearby_allies(enemy_fort,1000) then
+            for _,w in ipairs(waves) do
+                if w.ally and pull_distance(w.p,enemy_fort)<=700 then
+                    offer("finish",93,"Прикрой команду у трона","Есть численный перевес, союзники и крипы на базе врага")
+                    break
+                end
+            end
+        end
+        if fort then
+            local creeps=0
+            for _,w in ipairs(waves) do
+                if not w.ally and pull_distance(w.p,fort)<=700 then creeps=creeps+1 end
+            end
+            local attackers_near=near(enemies,fort,1000)
+            local defenders=nearby_allies(fort,950)
+            local fort_hp,fort_max=optional(Entity.GetHealth,fort_unit),optional(Entity.GetMaxHealth,fort_unit)
+            local critical=fort_hp and fort_max and fort_max>0 and fort_hp/fort_max<=0.25
+            local direct=map_plan.building_hits[fort_unit]
+            direct=direct and now-direct.at<=3
+            if direct or attackers_near>0 or creeps>=2 or critical and creeps>0 then
+                local title="Защищай трон"
+                local reason=attackers_near>0 and "Враг у Древнего" or "Вражеская пачка у Древнего"
+                if critical then
+                    reason="У трона четверть HP или меньше"
+                elseif attackers_near>defenders+1 then
+                    title="Защищай трон с союзниками";reason="У трона численный перевес врага"
+                elseif direct then
+                    reason="Трон только что получил урон"
+                elseif attackers_near==0 and pull_distance(origin,fort)<=950 then
+                    title="Убери крипов у трона"
+                end
+                local distant=pull_distance(origin,fort)>3000
+                local covered=distant and not direct and not critical and attackers_near==0 and defenders>=2 and creeps<=3
+                if not covered then
+                    if distant and not teleporting() and (map_plan.hits[me] or near(enemies,origin,650)>0) and usable_item(me,"item_tpscroll") then
+                        offer("throne",120,"Найди укрытие для TP на базу",reason)
+                    else
+                        defense("throne",120,title,reason,fort)
+                    end
+                end
+            end
+        end
+        -- A summon or illusion can hit an exposed building without a lane wave.
+        -- Read the victim only while its handle is valid; discard a stopped siege promptly.
+        for building,hit in pairs(map_plan.building_hits) do
+            if now-hit.at>3 or not alive(building) then
+                map_plan.building_hits[building]=nil
+            elseif hit.lane then
+                local position=Entity.GetAbsOrigin(building)
+                local current,maximum=optional(Entity.GetHealth,building),optional(Entity.GetMaxHealth,building)
+                local low=current and maximum and maximum>0 and current/maximum<=0.35
+                local score=low and 116 or 111
+                local id="rax"..hit.name
+                defense(id,score,"Защищай бараки · "..hit.lane,
+                    low and "Барак под ударом, осталось мало HP" or "Барак только что получил урон",position)
+            end
+        end
+        local worth={}
+        for _,h in ipairs(allies) do
+            local player=optional(Entity.RecursiveGetOwner,h)
+            local stats=player and optional(Player and Player.GetTeamPlayer,player)
+            if stats and type(stats.networth)=="number" then worth[#worth+1]={hero=h,gold=stats.networth} end
+        end
+        table.sort(worth,function(a,b)return a.gold>b.gold end)
+        local cores={}
+        for i=1,math.min(3,#worth) do cores[worth[i].hero]=true end
+        if carry then cores[carry]=true end
+        local function core_approaching_wave(p)
+            for h in pairs(cores) do
+                local last,pos=map_plan.previous[h],positions[h]
+                if last and pos then
+                    local d=pull_distance(pos,p)
+                    if d<=2400 and pull_distance(last,p)-d>=90 then return true end
+                end
+            end
+            return false
+        end
+        for lane,siege in pairs(map_plan.sieges) do
+            if siege.fell_at then
+                if now-siege.fell_at>18 then map_plan.sieges[lane]=nil end
+            elseif now-siege.hit_at>5 then
+                map_plan.sieges[lane]=nil
+            elseif optional(Entity.IsAlive,siege.tower)==false then
+                siege.fell_at=now
+            end
+        end
+        -- Distinct lanes and visible attackers only. Evaluate the distraction once.
+        local pressured_lanes={}
+        for _,tower in pairs(towers) do
+            if alive(tower) and Entity.IsSameTeam(tower,me) then
+                local lane=(optional(NPC.GetUnitName,tower) or ""):match("tower[12]_([%a]+)$")
+                local pos=Entity.GetAbsOrigin(tower)
+                if lane and near(enemies,pos,1200)>=2 then
+                    for _,w in ipairs(waves) do
+                        if not w.ally and pull_distance(w.p,pos)<=900 then pressured_lanes[lane]=true;break end
+                    end
+                end
+            end
+        end
+        local movement,retreat,staging={},{},{}
+        for _,t in pairs(towers) do
+            local name=optional(NPC.GetUnitName,t) or ""
+            local tier,lane=name:match("tower(%d)_([%a]+)")
+            if not tier and name:match("tower4$") then tier="4" end
+            if tier=="4" then name=name..tostring(optional(Entity.GetIndex,t) or t) end
+            local p=alive(t) and Entity.GetAbsOrigin(t)
+            if p and tier then
+                local friendly=Entity.IsSameTeam(t,me)
+                local falling=friendly and collapsing(t,now)
+                local aw,ew=0,0
+                for _,w in ipairs(waves) do if pull_distance(w.p,p)<=900 then
+                    if w.ally then aw=aw+1 else ew=ew+1 end
+                end end
+                local foe=near(enemies,p,1200)
+                local label=(lanes[lane] or "база").."-Т"..tier
+                local distance=pull_distance(origin,p)
+                if not friendly and tonumber(tier)<=2 and aw>=2 and core_pos and distance<=2400
+                    and pull_distance(core_pos,p)<=1100 and advantage>=0 and not wounded and not depleted
+                    and not recent_enemy(p,1400) and attackers[t] and map_plan.actions[carry]
+                    and same(map_plan.actions[carry].target,t) then
+                    for other_lane in pairs(pressured_lanes) do
+                        if other_lane~=lane then
+                            offer("trade"..name,88.9,"Прикрой пуш · "..label,"Двое врагов у нашей башни на другой линии")
+                            break
+                        end
+                    end
+                end
+                if can_tp and friendly and not falling then
+                    local arrival=pull_distance(core_pos,p)
+                    local hp_t,max_t=optional(Entity.GetHealth,t),optional(Entity.GetMaxHealth,t)
+                    local fragile=hp_t and max_t and max_t>0 and hp_t/max_t<0.12 and (ew>=2 or foe>0)
+                    if arrival<=750 and not fragile and foe<=nearby_allies(p,1200)+1 then
+                        offer("tp_help"..name,96-arrival/1000,"TP к керри · "..label,
+                            "Керри получил урон рядом с этой башней")
+                    end
+                end
+                if not friendly and distance<=2400 and pull_visible(t) then
+                    local target=optional(Tower and Tower.GetAttackTarget,t)
+                    if target and same(target,me) then
+                        offer("aggro"..name,115,"Выйди из-под башни","Цель "..label.." сейчас ты")
+                    elseif target and carry and positions[carry] and same(target,carry)
+                        and pull_distance(origin,positions[carry])<=1600 then
+                        offer("core_aggro"..name,95,"Прикрой керри у "..label,"Текущая цель башни — керри")
+                    end
+                end
+                if not friendly and tier=="3" and core_pos and distance<=2000 then
+                    local core_distance=pull_distance(core_pos,p)
+                    local hit=map_plan.actions[carry]
+                    local pushing=hit and hit.kind=="push" and same(hit.target,t)
+                    local last=map_plan.previous[carry]
+                    local moving_away=last and core_distance>pull_distance(last,p)+95
+                    local siege_state=map_plan.highground
+                    if pushing and core_distance<=1100 and not moving_away then
+                        map_plan.highground={tower=t,core=carry,at=now}
+                    end
+                    if siege_state and siege_state.core==carry and same(siege_state.tower,t)
+                        and now-siege_state.at<=5 and core_distance<=1700 and foe>0 then
+                        if moving_away then siege_state.retreat=true end
+                        if siege_state.retreat and not pushing and distance<core_distance then
+                            offer("hg_exit"..name,94,"Отойди вместе с керри","Керри отошёл от Т3, ты ближе к башне, рядом враг")
+                        end
+                    end
+                    if core_distance<=1100 and nearby_allies(core_pos,950,carry)>0 and not moving_away then
+                        if aw==0 and not pushing and advantage>=0 then
+                            local behind=0
+                            for _,w in ipairs(waves) do
+                                if w.ally and pull_distance(w.p,core_pos)<=1100 and pull_distance(w.p,p)>core_distance+200 then
+                                    behind=behind+1
+                                end
+                            end
+                            if behind>=2 then
+                                offer("hg_wait"..name,67,"Пропусти пачку вперёд","Керри у Т3, союзные крипы ещё позади")
+                            end
+                        elseif pushing and aw>=2 and advantage>=0 then
+                            for _,entry in ipairs(inventory(carry)) do
+                                if entry.slot<=5 and entry.name=="item_aegis" then
+                                    offer("aegis"..name,89,"Держись за керри с Aegis","Керри с пачкой бьёт "..label)
+                                    break
+                                end
+                            end
+                        end
+                    end
+                end
+                -- Look one wave ahead when a group is moving up a lane before a siege.
+                local siege=map_plan.sieges[lane]
+                local follow=siege and siege.fell_at and siege.next_tier==tonumber(tier)
+                if not friendly and (tonumber(tier)<=2 or follow) and not wounded and not depleted and foe<2 and aw<2 and advantage>=0 and distance<=4600 then
+                    local best_count,leader=0,nil
+                    for _,h in ipairs(allies) do
+                        local anchor=positions[h]
+                        local d=pull_distance(anchor,p)
+                        if cores[h] and d>=1050 and d<=2600 and nearby_allies(anchor,800,h)>0 then
+                            local count=0
+                            for _,w in ipairs(waves) do
+                                if w.ally and pull_distance(w.p,anchor)<=850 and pull_distance(w.p,p)<=2600 then count=count+1 end
+                            end
+                            local key=name..tostring(optional(Entity.GetIndex,h) or h)
+                            local last=map_plan.previous[h]
+                            local delta=last and pull_distance(last,p)-d or 0
+                            local since=delta>65 and now or map_plan.staging and map_plan.staging[key]
+                            if count>=2 and since and now-since<=3 and delta>=-65 then
+                                staging[key]=since
+                                if count>best_count or (count==best_count and leader and key<leader.key) then
+                                    best_count=count;leader={key=key,pos=anchor}
+                                end
+                            end
+                        end
+                    end
+                    if leader then
+                        local key="stage"..name
+                        local close=reached(key,leader.pos,950)
+                        local title=close and ("Иди за пачкой к "..label) or ("Соберись с командой у "..label)
+                        local reason="Кор с союзником идут к башне вместе с пачкой"
+                        if follow then
+                            reason="Предыдущая башня упала, кор и пачка идут дальше"
+                            if tier=="3" then
+                                title="Дождись пачки перед "..label
+                            else
+                                title="Сопроводи пачку к "..label
+                            end
+                        end
+                        offer(key,(follow and 58 or 50)-distance/10000,title,reason,close)
+                    end
+                end
+                local direct=map_plan.building_hits[t]
+                local covered=not direct and foe==0 and ew>=2 and nearby_allies(p,900)>=2 and not falling
+                if friendly and tonumber(tier)>=3 and (direct or ew>=2 or foe>0) and not covered then
+                    defense(name,110+math.min(4,foe),"Защищай "..label,direct and "Башня только что получила урон" or foe>0 and "Враг у башни" or "Пачка заходит на базу",p,falling)
+                elseif friendly and ew>=2 and foe>0 and nearby_allies(p,1100)>=foe and pull_distance(origin,p)<=2200 then
+                    offer(name,85,"Помоги удержать "..label,"У башни вражеская пачка, союзники уже на защите")
+                elseif friendly and ew>=2 and foe>nearby_allies(p,1100)+1 and pull_distance(origin,p)<=1450 then
+                    offer("yield"..name,89,"Отойди от "..label,"Врагов у башни больше, чем защитников")
+                elseif friendly and ew>=2 and foe==0 and nearby_allies(p,1600)==0 and pull_distance(origin,p)<=2800 then
+                    local unsafe=false
+                    for _,s in pairs(map_plan.seen) do
+                        if now-s.at<=6 and pull_distance(s.p,p)<=1450 then unsafe=true;break end
+                    end
+                    if not unsafe and not core_approaching_wave(p) and not smoked and not map_plan.hits[me] and not (wounded and distance>850) then
+                        if advantage<=-2 and distance<=850 and not falling then
+                            offer("hold_wave"..name,86,"Отбей пачку под "..label,"Ты уже под башней, союзники ждут возрождения")
+                        else
+                            offer(name,40-pull_distance(origin,p)/2000,"Забери пачку · "..label,"Свободная пачка у нашей башни")
+                        end
+                    end
+                elseif not friendly and aw>=2 then
+                    local tower_z
+                    if tonumber(tier)>=3 and distance<=1800 then tower_z=ground_height(p) end
+                    local my_z=tower_z and ground_height(origin)
+                    for _,h in ipairs(allies) do
+                        local d=pull_distance(positions[h],p)
+                        local a=map_plan.actions[h]
+                        local prev=map_plan.previous[h]
+                        local pushing=a and a.kind=="push" and same(a.target,t)
+                        local key=name..tostring(optional(Entity.GetIndex,h) or h)
+                        local last_distance=prev and pull_distance(prev,p)
+                        local advanced=last_distance and last_distance>d+65
+                        local leaving=last_distance and d>last_distance+100
+                        local until_time=leaving and now+3 or map_plan.retreat and map_plan.retreat[key]
+                        if until_time and until_time>=now and not advanced and not pushing then retreat[key]=until_time end
+                        local since=advanced and now or map_plan.movement and map_plan.movement[key]
+                        if since and now-since<=2.25 and not retreat[key] then movement[key]=since end
+                        local elsewhere=a and a.kind~="farm" and not pushing
+                        if tonumber(tier)>=3 and map_plan.return_until and now<map_plan.return_until
+                            and cores[h] and d<=1200 and pull_distance(origin,p)<=1800 then
+                            offer("return"..name,92,"Прикрой отход с "..label,"Враг вернулся в игру, перевес сократился")
+                        end
+                        if advantage>=2 and cores[h] and d<=1450 and not recent_enemy(p,1200) and not retreat[key] and not elsewhere then
+                            offer("window"..key,79-d/2000,"С кором на "..label,"У врага потери, кор и пачка уже у башни")
+                        end
+                        if advantage>-2 and not elsewhere and d<=1700 and (pushing or cores[h] and movement[key] and ultimate_ready(h)) then
+                            local who=(optional(NPC.GetUnitName,h) or "союзник"):gsub("^npc_dota_hero_",""):gsub("_"," ")
+                            local title="С "..who.." · "..label
+                            local reason=pushing and "Союзник бьёт "..label or "Пачка подходит, ульт готов"
+                            if tonumber(tier)>=3 and pushing and (role=="npc_dota_hero_dazzle" or role=="npc_dota_hero_oracle") then
+                                title="За "..who.." · будь рядом для сейва"
+                            end
+                            if tower_z and my_z and pushing and cores[h] and d<=950 then
+                                local core_z=ground_height(positions[h])
+                                -- Broad dead band keeps the slope itself ambiguous.
+                                if core_z and math.abs(core_z-tower_z)<=24 and tower_z-my_z>=80 then
+                                    title="Прикрой кора с нижней стороны"
+                                    reason="Кор бьёт "..label.." сверху, ты ниже"
+                                elseif core_z and tower_z-core_z>=80 and math.abs(my_z-tower_z)<=24 then
+                                    title="Вернись ближе к кору"
+                                    reason="Ты на уровне "..label..", кор бьёт снизу"
+                                end
+                            end
+                            offer(key,pushing and objective_score(t,p) or 62,title,reason)
+                        end
+                    end
+                end
+            end
+        end
+        for t,last in pairs(map_plan.tower_health) do
+            if last.at~=now then map_plan.tower_health[t]=nil end
+        end
+        for h,a in pairs(map_plan.actions) do
+            if advantage>-2 and a.kind=="roshan" and pull_visible(a.target) and h~=me then
+                local pit=Entity.GetAbsOrigin(a.target)
+                local close=reached("roshan",pit,1200)
+                local enemy_count=near(enemies,pit,1300)
+                local contested=enemy_count>0
+                local label=contested and "Прикрой союзников у ямы" or close and "Держи вход к Рошану" or "Соберись к Рошану"
+                local reason=contested and "У Рошана виден враг" or "Союзник бьёт Рошана"
+                if contested and not close and enemy_count>nearby_allies(pit,1200) then
+                    label="Соберись с живыми у Рошана";reason="У ямы виден перевес врага"
+                elseif contested and close and wounded then
+                    label="Отойди от входа в яму";reason="У тебя мало HP, у Рошана виден враг"
+                elseif close and not contested and not smoked and not wounded and not map_plan.hits[me] and not recent_enemy(pit,1500)
+                    and near(observers,pit,1600)==0 and has_observer(inventory(me)) then
+                    label="Дай обзор на подход к яме"
+                    reason="Союзник бьёт Рошана, рядом нет союзного обса"
+                end
+                offer("roshan",objective_score(a.target,pit),label,reason,close)
+            end
+        end
+        local exit=map_plan.pit_exit
+        if exit then
+            local pos=positions[exit.hero]
+            if now>exit.until_time or not pos or not pull_visible(exit.target) or attackers[exit.target]
+                or near(enemies,Entity.GetAbsOrigin(exit.target),1300)==0 then
+                map_plan.pit_exit=nil
+            elseif pull_distance(origin,pos)<=1600 then
+                offer("pit_exit",91,"Прикрой отход от ямы","Союзник отошёл от Рошана, у ямы виден враг")
+            end
+        end
+        if carry and positions[carry] and map_plan.actions[carry] and map_plan.actions[carry].kind=="farm"
+            and nearby_allies(positions[carry],1100,carry)==0 then
+            local danger=0
+            for _,s in pairs(map_plan.seen) do if pull_distance(s.p,positions[carry])<=2200 then danger=danger+1 end end
+            for _,h in pairs(heroes) do
+                if pull_visible(h) and not Entity.IsSameTeam(h,me) and real_hero(h)
+                    and pull_distance(Entity.GetAbsOrigin(h),positions[carry])<=1400 and (usable_item(h,"item_blink") or usable_item(h,"item_overwhelming_blink")
+                        or usable_item(h,"item_swift_blink") or usable_item(h,"item_arcane_blink")) then
+                    offer("blink_threat",81,"Подстрахуй керри","У видимого врага рядом готов Blink")
+                    break
+                end
+            end
+            if danger>=2 then
+                local close=reached("cover",positions[carry],950)
+                offer("cover",80,close and "Оставайся за керри" or "Подойди прикрыть керри","У кора недавно видели двоих",close)
+            end
+        end
+        if #candidates==0 and carry and positions[carry] and not same(me,carry) then
+            local close=pull_distance(origin,positions[carry])<1200
+            offer("standby",10,close and "Оставайся на подстраховке" or "Проверь позицию своего кора",
+                close and "Кор рядом, срочной цели пока нет" or "На карте пока нет подтверждённой цели")
+        end
+        map_plan.previous=positions;map_plan.movement=movement;map_plan.retreat=retreat;map_plan.staging=staging
+        local best,old
+        for _,c in ipairs(candidates) do
+            if not best or c.score>best.score or c.score==best.score and c.key<best.key then best=c end
+            if map_plan.task and c.key==map_plan.task.key and (not old or c.score>old.score) then old=c end
+        end
+        if old and best then
+            local gap=best.score-old.score
+            local both_objectives=old.score>=87 and old.score<89 and best.score<89
+            if (best.score<87 and gap<=6 and old.key~="regroup") or (both_objectives and gap<0.015) then best=old end
+        end
+        map_plan.task=best
+        map_plan.status=best and best.reason or "Пока нет подтверждённой цели"
+    end
+    register_update("map_plan",function()
+        local ok,err=pcall(update)
+        if not ok then clear("Данные карты недоступны");report_error("План на карте",err) end
+    end)
+    local previous_end=script.OnGameEnd
+    function script.OnGameEnd() clear("Ожидание");previous_end() end
+end
 local function island_update()
     local now=os.clock()
     if now<island.next_tick then return end
@@ -2256,6 +3345,7 @@ local function island_update()
     if not ok or not available then
         if island.sdk then
             island_method(sdk,"SetSupportHint",nil)
+            island_method(sdk,"SetLaneAdvice",nil)
             island_method(sdk,"SetCampMarker",nil,nil)
             island_method(sdk,"SetCampChoices",{})
             island_cleanup()
@@ -2319,6 +3409,8 @@ local function island_update()
                         island.choice_cache[id]=choice
                     end
                     choice.box=box; choice.position=pos; choice.selected=selected
+                    choice.alert=selected and pull.watch and (pull.watch.self_block or pull.watch.result or pull.watch.ally_pull)
+                    choice.block=selected and pull.watch and pull.watch.self_block
                     choice.text=selected and (pull.task and pull.status or pull.watch and pull.watch.status) or "Лагерь"
                     choices[#choices+1]=choice
                 end
@@ -2357,19 +3449,24 @@ local function island_update()
         end
     end
     island.lane_warning=urgent
-    local task=tp or lane_alert.dive or lane_alert.stay or lane_alert.enemy_pull or pull.task and pull.status
+    local plan=map_plan and map_plan.task
+    if ui.map_plan and ui.map_plan:Get() and match_time>=600 then tp=nil end
+    local task=plan and plan.score>=90 and plan.label or tp or lane_alert.dive or lane_alert.stay or lane_alert.enemy_pull
+        or plan and plan.score>10 and plan.label
+        or watched and (watched.self_block or watched.tactical or watched.result or watched.ally_pull) or pull.task and pull.status
         or watched and watched.warning and (watched.enemy_ward and team_hint.ward_stock and stock or watched.status)
-        or watched and near_window
+        or xp and xp.hint or watched and near_window
             and (watched.forecast and (hint.." · "..watched.forecast) or hint)
         or watched and watched.forecast
-        or stock or ui.lane_advisor:Get() and lane_advice.status
-    island_method(sdk,"SetSupportHint",task and ("Игра %02d:%02d"):format(minute,clock_seconds) or nil)
-    island_method(sdk,"SetLaneAdvice",task)
+        or stock or ui.lane_advisor:Get() and lane_advice.status or plan and plan.label
+    local showing_plan=plan and task==plan.label
+    island_method(sdk,"SetSupportHint",showing_plan and task or task and ("Игра %02d:%02d"):format(minute,clock_seconds) or nil)
+    island_method(sdk,"SetLaneAdvice",showing_plan and plan.reason or task)
     local marker_position,marker_text
     if ui.pull:Get() and watched and not pull.selection then
         local base=watched.position
         marker_position=Vector(base.x,base.y,base.z+150)
-        marker_text=watched.status
+        marker_text=watched.self_block or watched.result or watched.ally_pull or watched.status
     elseif ui.pull:Get() and pull.task and not pull.selection and pull_visible(pull.task.target) then
         local target=pull.task.target
         local base=Entity.GetAbsOrigin(target)
@@ -2413,6 +3510,7 @@ function script.OnGameEnd()
     island_cleanup(); island.next_tick=-math.huge
     island.choice_cache={}
     island_method(SupportHelperIsland,"SetSupportHint",nil)
+    island_method(SupportHelperIsland,"SetLaneAdvice",nil)
     island_method(SupportHelperIsland,"SetCampMarker",nil,nil)
     island_end()
 end
@@ -2526,14 +3624,18 @@ local function panel_draw()
     end)
     text("X",606,20,18,muted)
     button(594,8,38,42,function() ui.window:Set(false); panel.drag=nil end)
-    for i,label in ipairs({"Защита","Настр.","Диагн.","Опыт","Дальн.","Реген","Отвод","Денай"}) do
+    for i,label in ipairs({"Защита","Настр.","Диагн.","Опыт","Дальн.","Реген","Отвод","Денай","Карта"}) do
         local tab=i
         local x=20+(i-1)*67
         rect(x,75,63,34,panel.tab==i and Color(47,92,93,255) or Color(31,40,55,255),6)
         text(label,x+3,84,10)
         button(x,75,63,34,function() panel.tab=tab end)
     end
-    if panel.tab==1 then
+    if panel.tab==9 then
+        row(122,"План на карте","Одна задача после линии · с 10:00",ui.map_plan)
+        text(map_plan.task and map_plan.task.label or "План на карте",24,216,17,green)
+        text(map_plan.status,24,249,13,muted)
+    elseif panel.tab==1 then
         row(122,"Защита киллов","Атаки и способности; общий расчёт входящего урона",ui.enabled)
         row(183,"Разрешить добить, если кор не успевает","Проверять дальность и доступный прогноз",ui.core_window)
         row(244,"Оставлять ластхиты кору","Разрешать добить крипа, которого кор не возьмёт",ui.lane)
@@ -2772,6 +3874,9 @@ local function create_support_island()
                 Render.FilledRect(Vec2(x,y),Vec2(x+width,y+height),Color(16,22,30,240),16,flags)
                 local color=camp.selected and Color(75,230,145,255) or Color(170,190,210,255)
                 Render.Text(state.font,14,camp.selected and "+" or "o",Vec2(x+10,y+7),color)
+                if camp.alert then
+                    Render.Text(state.font,13,camp.alert,Vec2(x,y-19),camp.block and Color(255,180,62,255) or color)
+                end
                 if expansion>0.85 then
                     Render.Text(state.font,11,fit(camp.text or "Лагерь",11,width-45),Vec2(x+30,y+9),color)
                     Render.Text(state.font,12,"Выбрать лагерь",Vec2(x+12,y+43),Color(235,241,248,255))
@@ -2792,7 +3897,7 @@ local function create_support_island()
                     for i=1,4 do
                         local a,av=Render.WorldToScreen(corners[i])
                         local b,bv=Render.WorldToScreen(corners[i%4+1])
-                        if av and bv then Render.Line(a,b,Color(70,240,130,230),2) end
+                        if av and bv then Render.Line(a,b,camp.block and Color(255,180,62,255) or Color(70,240,130,230),2) end
                     end
                 end
             end
